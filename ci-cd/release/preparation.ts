@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { checkChangelogFile } from './candidateChangelogs.ts';
+import { commitCandidate } from './candidateCommit.ts';
 import { checkCandidateTree, readCandidateApps } from './candidateTree.ts';
 import { checkChangesetDirectory, checkChangesetsStatus } from './changesetStatus.ts';
 import { writeReleaseChangesets } from './changesets.ts';
@@ -15,9 +16,11 @@ type Stage =
   | 'Changesets status'
   | 'Changesets version'
   | 'changelog formatting'
-  | 'candidate verification';
+  | 'candidate verification'
+  | 'candidate commit';
 type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
 type Options = { cwd: string; plan: ReleasePlan; sourceRef?: string };
+type Mode = 'changesets' | 'version' | 'commit';
 
 const mainRef = 'refs/heads/main';
 
@@ -44,6 +47,7 @@ const checkReleaseSource = (git: ReturnType<typeof gitIn>, sourceSha: string, so
   ) {
     throw new Error('Changesets status requires an unambiguous local main branch.');
   }
+  return headRef;
 };
 
 const checkVersionConfig = (cwd: string) => {
@@ -58,7 +62,7 @@ const readLockfile = (cwd: string) => {
   return existsSync(path) ? readFileSync(path) : undefined;
 };
 
-const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, version: boolean, report?: ReportProgress) => {
+const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, mode: Mode, report?: ReportProgress) => {
   if (plan.status === 'no-release') return null;
 
   const { sourceSha } = plan;
@@ -86,7 +90,7 @@ const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, version: boole
     }
     await checkChangesetsStatus(preparationDir, env, apps);
     report?.('Completed', stage, packageNames);
-    if (version) {
+    if (mode !== 'changesets') {
       stage = 'Changesets version';
       report?.('Starting', stage, packageNames);
       checkReleaseSource(git, sourceSha, sourceRef);
@@ -111,8 +115,17 @@ const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, version: boole
       if (!isDeepStrictEqual(lockfile, readLockfile(preparationDir))) {
         throw new Error('pnpm-lock.yaml must remain byte-for-byte unchanged.');
       }
-      await checkCandidateTree(preparationDir, env, sourceSha, candidateApps, generatedPaths);
+      const files = await checkCandidateTree(preparationDir, env, sourceSha, candidateApps, generatedPaths);
       report?.('Completed', stage, packageNames);
+
+      if (mode === 'commit') {
+        stage = 'candidate commit';
+        report?.('Starting', stage, packageNames);
+        const headRef = checkReleaseSource(git, sourceSha, sourceRef);
+        const candidate = commitCandidate({ preparationDir, env, plan, candidateApps, files, headRef });
+        report?.('Completed', stage, packageNames);
+        return candidate;
+      }
     }
     return { preparationDir, sourceSha };
   } catch (error) {
@@ -138,7 +151,10 @@ const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, version: boole
 
 // Successful preparation leaves the verified Changesets input in the existing checkout.
 export const prepareReleaseCheckout = (options: Options, report?: ReportProgress) =>
-  prepareCheckout(options, false, report);
+  prepareCheckout(options, 'changesets', report);
 
 export const versionReleaseCheckout = (options: Options, report?: ReportProgress) =>
-  prepareCheckout(options, true, report);
+  prepareCheckout(options, 'version', report);
+
+export const createReleaseCandidate = (options: Options, report?: ReportProgress) =>
+  prepareCheckout(options, 'commit', report);

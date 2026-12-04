@@ -13,6 +13,8 @@ import {
 } from './manifests.ts';
 import type { AppVersionPlan } from './versions.ts';
 
+export type CandidateFiles = ReadonlyMap<string, { mode: string; blob: string }>;
+
 export const readCandidateApps = (cwd: string, git: Git, sourceSha: string, apps: readonly AppVersionPlan[]) => {
   const source = createManifestReader(git)(sourceSha);
   return apps.map((app) => {
@@ -42,21 +44,18 @@ export const readCandidateApps = (cwd: string, git: Git, sourceSha: string, apps
   });
 };
 
-const checkCandidateFiles = (
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  sourceSha: string,
-  apps: ReturnType<typeof readCandidateApps>
-) => {
+const readWorktreeChanges = (cwd: string, env: NodeJS.ProcessEnv, baseline: string) => {
   const directory = mkdtempSync(join(tmpdir(), 'goto-candidate-tree-'));
   try {
-    // A source index checks the full working tree without refreshing the caller's index or
+    // A fresh index checks the full working tree without refreshing the caller's index or
     // inheriting assume-unchanged or skip-worktree flags.
-    const sourceGit = gitIn(cwd, { ...env, GIT_INDEX_FILE: join(directory, 'index') });
-    sourceGit('read-tree', sourceSha);
-    const tracked = sourceGit(
+    const git = gitIn(cwd, { ...env, GIT_INDEX_FILE: join(directory, 'index') });
+    git('read-tree', baseline);
+    const fields = git(
       '-c',
       'core.filemode=true',
+      '-c',
+      'core.fsmonitor=false',
       'diff',
       '--raw',
       '--no-renames',
@@ -64,30 +63,62 @@ const checkCandidateFiles = (
       '--no-relative',
       '--ignore-submodules=none',
       '-z',
-      sourceSha,
+      baseline,
       '--'
     ).split('\0');
-    const untracked = new Set(
-      sourceGit('ls-files', '--others', '--exclude-standard', '-z', '--').split('\0').filter(Boolean)
-    );
-    const manifests = new Set(apps.map(({ path }) => path));
-    const changelogs = new Set(apps.map(({ changelogPath }) => changelogPath));
-    const unexpected = (path: string) => new Error(`Unexpected candidate tree change to ${JSON.stringify(path)}.`);
-    for (let i = 0; i < tracked.length - 1; i += 2) {
-      const [oldMode, newMode] = tracked[i].slice(1).split(' ');
-      const path = tracked[i + 1];
-      if (oldMode === newMode && (oldMode === '100644' || oldMode === '100755') && manifests.delete(path)) continue;
-      if (oldMode === '100644' && oldMode === newMode && changelogs.delete(path)) continue;
-      throw unexpected(path);
+    const tracked: { path: string; oldMode: string; newMode: string }[] = [];
+    for (let index = 0; index < fields.length - 1; index += 2) {
+      const [oldMode, newMode] = fields[index].slice(1).split(' ');
+      tracked.push({ path: fields[index + 1], oldMode, newMode });
     }
-    for (const path of untracked) {
-      if (!changelogs.delete(path)) throw unexpected(path);
-    }
-    if (manifests.size || changelogs.size) {
-      throw new Error(`Missing candidate tree changes to ${[...manifests, ...changelogs].join(', ')}.`);
-    }
+    const untracked = git('ls-files', '--others', '--exclude-standard', '-z', '--').split('\0').filter(Boolean);
+    return { tracked, untracked };
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+};
+
+const checkCandidateFiles = (
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  sourceSha: string,
+  apps: ReturnType<typeof readCandidateApps>
+) => {
+  const { tracked, untracked } = readWorktreeChanges(cwd, env, sourceSha);
+  const git = gitIn(cwd, env);
+  const manifests = new Set(apps.map(({ path }) => path));
+  const changelogs = new Set(apps.map(({ changelogPath }) => changelogPath));
+  const unexpected = (path: string) => new Error(`Unexpected candidate tree change to ${JSON.stringify(path)}.`);
+  const files = new Map<string, { mode: string; blob: string }>();
+  const recordFile = (path: string, mode: string) => {
+    const blob = git('hash-object', '--no-filters', '--', path).trim();
+    files.set(path, { mode, blob });
+  };
+  for (const { path, oldMode, newMode } of tracked) {
+    const manifest = (oldMode === '100644' || oldMode === '100755') && manifests.delete(path);
+    const changelog = oldMode === '100644' && changelogs.delete(path);
+    if (oldMode !== newMode || (!manifest && !changelog)) throw unexpected(path);
+    recordFile(path, newMode);
+  }
+  for (const path of untracked) {
+    if (!changelogs.delete(path)) throw unexpected(path);
+    recordFile(path, '100644');
+  }
+  if (manifests.size || changelogs.size) {
+    throw new Error(`Missing candidate tree changes to ${[...manifests, ...changelogs].join(', ')}.`);
+  }
+  return files;
+};
+
+export const checkCandidateWorktree = (cwd: string, env: NodeJS.ProcessEnv, tree: string, files: CandidateFiles) => {
+  const { tracked, untracked } = readWorktreeChanges(cwd, env, tree);
+  const changed = new Set([...tracked.map(({ path }) => path), ...untracked]);
+  const git = gitIn(cwd, env);
+  for (const [path, { blob }] of files) {
+    if (!changed.has(path) && git('hash-object', '--no-filters', '--', path).trim() !== blob) changed.add(path);
+  }
+  if (changed.size) {
+    throw new Error(`The candidate checkout changed after verification.\n${JSON.stringify([...changed])}`);
   }
 };
 
@@ -114,7 +145,7 @@ export const checkCandidateTree = async (
   );
   if (staged)
     throw new Error(`The candidate must leave the index unchanged. Staged changes: ${JSON.stringify(staged)}.`);
-  checkCandidateFiles(cwd, env, sourceSha, apps);
+  const files = checkCandidateFiles(cwd, env, sourceSha, apps);
   for (const { app, path, manifest, changelogPath, previous } of apps) {
     checkManifestVersionChange(
       path,
@@ -125,4 +156,5 @@ export const checkCandidateTree = async (
     checkChangelogFile(cwd, changelogPath, true);
     await checkCandidateChangelog(cwd, env, git, sourceSha, changelogPath, previous, app);
   }
+  return files;
 };

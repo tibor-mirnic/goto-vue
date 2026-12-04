@@ -1,5 +1,15 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +29,7 @@ const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([n
 let cwd: string;
 let onboardingSha: string;
 
-const git = (...args: string[]) =>
+const gitOutput = (...args: string[]) =>
   execFileSync(
     'git',
     [
@@ -36,7 +46,9 @@ const git = (...args: string[]) =>
       ...args
     ],
     { cwd, encoding: 'utf8', env: gitEnvironment, stdio: ['ignore', 'pipe', 'pipe'] }
-  ).trim();
+  );
+
+const git = (...args: string[]) => gitOutput(...args).trim();
 
 const write = (path: string, content: string) => {
   const file = join(cwd, path);
@@ -82,6 +94,32 @@ const noReleaseApp = (packageName: string, baselineSha: string, currentVersion: 
   bump: null,
   contributions: []
 });
+
+const candidateFixture = () => {
+  write('package.json', JSON.stringify({ name: 'sample-workspace', private: true }));
+  write('.gitignore', 'node_modules/\n');
+  write('.changeset/README.md', 'Release notes live here.\n');
+  write(
+    '.changeset/config.json',
+    JSON.stringify({
+      baseBranch: 'main',
+      changelog: '@changesets/cli/changelog',
+      privatePackages: { version: true, tag: false },
+      commit: false
+    })
+  );
+  write('pnpm-lock.yaml', 'lockfileVersion: 9.0\n');
+  onboardingSha = commit('build: configure release tools');
+  for (const dependency of ['@changesets/cli', 'vite-plus']) {
+    const target = join(cwd, 'node_modules', dependency);
+    mkdirSync(dirname(target), { recursive: true });
+    symlinkSync(join(root, 'node_modules', dependency), target, 'dir');
+  }
+  write(backendFile, 'validate incoming jobs');
+  write('apps/front-office/src/index.ts', 'list pending jobs');
+  git('tag', 'onboarding', onboardingSha);
+  return commit('feat: show job status');
+};
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'release-plan-'));
@@ -184,6 +222,121 @@ test('plans exact versions, subjects, reasons and ordered release refs across di
   ]);
   expect(run(...args).stdout).toBe(result.stdout);
 });
+
+test('prepares a clean verified Git candidate with an exact message, parent, tree and repeatable SHA', () => {
+  const sourceSha = candidateFixture();
+  const args = ['--onboarding-sha', onboardingSha, '--source-sha', sourceSha];
+  const tags = git('show-ref', '--tags');
+  const { releaseCommitSubject, releaseCommitMessage, gitTags } = readPlan(run(...args));
+  expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+  expect(git('status', '--porcelain=v1')).toBe('');
+
+  const result = run('--prepare', ...args);
+  const candidate = readPlan(result);
+  const { candidateSha, apps } = candidate;
+  expect(candidate).toEqual({
+    status: 'release',
+    preparationDir: realpathSync(cwd),
+    sourceSha,
+    candidateSha: expect.stringMatching(/^[0-9a-f]{40}$/),
+    releaseCommitSubject,
+    releaseCommitMessage,
+    gitTags,
+    apps: [
+      { packageName: backend, directory: 'apps/queue-runner', version: '0.1.0' },
+      { packageName: frontend, directory: 'apps/front-office', version: '0.1.0' }
+    ]
+  });
+  expect(result.stderr).toContain(`Completed candidate commit for ${sourceSha}`);
+  expect(git('rev-list', '--parents', '-n1', candidateSha)).toBe(`${candidateSha} ${sourceSha}`);
+  expect(gitOutput('cat-file', 'commit', candidateSha).split('\n\n').slice(1).join('\n\n')).toBe(
+    `${releaseCommitMessage}\n`
+  );
+  expect(git('diff-tree', '--no-commit-id', '-r', '--name-only', candidateSha).split('\n')).toEqual([
+    'apps/front-office/CHANGELOG.md',
+    frontendManifest,
+    'apps/queue-runner/CHANGELOG.md',
+    backendManifest
+  ]);
+  for (const { packageName, directory, version } of apps) {
+    expect(git('cat-file', '-t', `${candidateSha}:${directory}`)).toBe('tree');
+    expect(JSON.parse(git('show', `${candidateSha}:${directory}/package.json`))).toMatchObject({
+      name: packageName,
+      version
+    });
+    expect(git('show', `${candidateSha}:${directory}/CHANGELOG.md`)).toContain('feat: show job status');
+  }
+  expect(git('rev-parse', 'HEAD')).toBe(candidateSha);
+  expect(git('status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+  expect(git('show-ref', '--tags')).toBe(tags);
+
+  git('checkout', '--detach', sourceSha);
+  git('branch', '-f', 'main', sourceSha);
+  execFileSync('git', ['config', 'i18n.commitEncoding', 'ISO-8859-1'], { cwd, env: gitEnvironment });
+  execFileSync('git', ['config', 'commit.gpgsign', 'true'], { cwd, env: gitEnvironment });
+  const retry = run('--prepare', '--source-ref', 'refs/heads/main', ...args);
+  expect(readPlan(retry)).toEqual(candidate);
+  expect(git('rev-parse', 'HEAD')).toBe(candidateSha);
+  expect(git('rev-parse', 'main')).toBe(sourceSha);
+  expect(git('show-ref', '--tags')).toBe(tags);
+  expect(git('status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+}, 20_000);
+
+test.each([
+  {
+    hook: 'pre-commit',
+    script: `printf '\\n' >> ${backendManifest}\ngit add -- ${backendManifest}`,
+    error: 'The commit hooks changed the verified candidate index.'
+  },
+  {
+    hook: 'pre-commit',
+    script: `printf '\\nhidden worktree change\\n' >> ${backendFile}\ngit update-index --assume-unchanged -- ${backendFile}`,
+    error: 'The candidate checkout changed after verification.'
+  },
+  {
+    hook: 'commit-msg',
+    script: 'git switch -c hook-branch',
+    error: 'The release checkout switched branches during candidate creation.'
+  },
+  {
+    hook: 'commit-msg',
+    script: `printf '\\nchanged by hook\\n' >> "$1"`,
+    error: 'The commit hooks changed the planned release message.'
+  }
+])(
+  'produces no candidate for a hook mutation with error $error',
+  ({ hook, script, error }) => {
+    const sourceSha = candidateFixture();
+    const tags = git('show-ref', '--tags');
+    git('config', 'core.hooksPath', join(cwd, '.git', 'hooks'));
+    writeFileSync(join(cwd, '.git', 'hooks', hook), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+
+    const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('Release preparation failed during candidate commit');
+    expect(result.stderr).toContain(error);
+    expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+    expect(git('show-ref', '--tags')).toBe(tags);
+  },
+  10_000
+);
+
+test('produces no candidate when Git stages different bytes than Changesets produced', () => {
+  candidateFixture();
+  write('.gitattributes', `${backendManifest} filter=release-fixture\n`);
+  const sourceSha = commit('chore: configure the fixture clean filter');
+  execFileSync('git', ['config', 'filter.release-fixture.clean', 'sed s/0.1.0/9.9.9/'], { cwd, env: gitEnvironment });
+
+  const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
+
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toContain('Release preparation failed during candidate commit');
+  expect(result.stderr).toContain(`The staged candidate changed the verified content or mode of "${backendManifest}".`);
+  expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+}, 10_000);
 
 test('writes deterministic Changesets input per affected package in the preparation checkout', async () => {
   manifest(backendManifest, backend, '0.0.0', { [shared]: 'workspace:*' });
@@ -322,15 +475,17 @@ test('preserves refs, the index and a dirty checkout on a no-release preview', (
   });
   const before = snapshot();
 
-  expect(readPlan(run('--onboarding-sha', onboardingSha))).toEqual({
-    sourceSha,
-    status: 'no-release',
-    apps: [noReleaseApp(backend, onboardingSha, '0.0.0'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
-    releaseCommitSubject: null,
-    releaseCommitMessage: null,
-    gitTags: []
-  });
-  expect(snapshot()).toEqual(before);
+  for (const mode of [[], ['--prepare']]) {
+    expect(readPlan(run(...mode, '--onboarding-sha', onboardingSha))).toEqual({
+      sourceSha,
+      status: 'no-release',
+      apps: [noReleaseApp(backend, onboardingSha, '0.0.0'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
+      releaseCommitSubject: null,
+      releaseCommitMessage: null,
+      gitTags: []
+    });
+    expect(snapshot()).toEqual(before);
+  }
 });
 
 test('fails without planner JSON for an invalid source or missing onboarding', () => {
