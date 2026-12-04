@@ -36,11 +36,22 @@ test.each(['oci.image.manifest', 'oci.image.index'])('resolves the exact top-lev
   expect(runCrane).toHaveBeenCalledExactlyOnceWith('crane', ['manifest', reference], expect.anything());
 });
 
-test('accepts HTTP 404 with a registry manifest-unknown diagnostic for the exact candidate tag', async () => {
-  runCrane.mockRejectedValueOnce(craneError(`${missingDiagnostic}\n`));
-  runCrane.mockRejectedValueOnce(craneError(`${statusLine(404)}\n${missingDiagnostic}\n`));
-  await expect(candidateTagRegistry.resolve(repository, tag)).resolves.toBeUndefined();
-  expect(runCrane).toHaveBeenNthCalledWith(2, 'crane', ['--verbose', 'manifest', reference], expect.anything());
+test.each(['MANIFEST_UNKNOWN', 'NAME_UNKNOWN'])(
+  'accepts HTTP 404 with a registry %s diagnostic for the exact candidate tag',
+  async (code) => {
+    const diagnostic = `${requestError}${code}: missing image`;
+    runCrane.mockRejectedValueOnce(craneError(`${diagnostic}\n`));
+    runCrane.mockRejectedValueOnce(craneError(`${statusLine(404)}\n${diagnostic}\n`));
+    await expect(candidateTagRegistry.resolve(repository, tag)).resolves.toBeUndefined();
+    expect(runCrane).toHaveBeenNthCalledWith(2, 'crane', ['--verbose', 'manifest', reference], expect.anything());
+  }
+);
+
+test('treats NAME_UNKNOWN with HTTP 403 as an inconclusive lookup', async () => {
+  const diagnostic = `${requestError}NAME_UNKNOWN: repository unknown`;
+  runCrane.mockRejectedValueOnce(craneError(`${diagnostic}\n`));
+  runCrane.mockRejectedValueOnce(craneError(`${statusLine(403)}\n${diagnostic}\n`));
+  await expect(candidateTagRegistry.resolve(repository, tag)).rejects.toThrow(/authoritative HTTP 404/i);
 });
 
 test.each([

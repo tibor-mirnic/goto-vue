@@ -41,7 +41,7 @@ Use arrow functions for implementations, including callbacks, object methods and
 
 ## Plan app releases
 
-The read-only `ci-cd:plan` task previews version bumps, the full release commit message and Git tags for the deployable apps. [Planner commands and example output](ci-cd/docs/release-planner.md) · [Planned release and deployment pipeline](ci-cd/docs/README.md)
+The read-only `ci-cd:plan` task previews version bumps, the full release commit message and Git tags for the deployable apps. [Planner commands and example output](ci-cd/docs/release-planner.md) · [App release process](ci-cd/docs/README.md)
 
 ## Host routes
 

@@ -18,8 +18,10 @@ const craneFailure = (error: unknown) =>
 
 const diagnosticPrefix = (reference: string) => `Error: fetching manifest ${reference}: `;
 
-const missingDiagnostic = (reference: string, endpoint: string) =>
-  `${diagnosticPrefix(reference)}GET ${endpoint}: MANIFEST_UNKNOWN: `;
+const reportsMissingManifest = (line: string | undefined, reference: string, endpoint: string) =>
+  ['MANIFEST_UNKNOWN', 'NAME_UNKNOWN'].some((code) =>
+    line?.startsWith(`${diagnosticPrefix(reference)}GET ${endpoint}: ${code}: `)
+  );
 
 const possibleMissingEndpoint = (error: unknown, repository: string, tag: string) => {
   const stderr = craneFailure(error);
@@ -28,7 +30,7 @@ const possibleMissingEndpoint = (error: unknown, repository: string, tag: string
   const registry = host === 'docker.io' ? 'index.docker.io' : host;
   const endpoint = `${registry}/v2/${path.join('/')}/manifests/${tag}`;
   return [`https://${endpoint}`, `http://${endpoint}`].find((url) =>
-    stderr.startsWith(missingDiagnostic(`${repository}:${tag}`, url))
+    reportsMissingManifest(stderr, `${repository}:${tag}`, url)
   );
 };
 
@@ -43,7 +45,7 @@ const confirmsMissingManifest = (error: unknown, reference: string, endpoint: st
   });
   return (
     diagnostics.length === 1 &&
-    lines.at(-1)?.startsWith(missingDiagnostic(reference, endpoint)) &&
+    reportsMissingManifest(lines.at(-1), reference, endpoint) &&
     statuses.length === 1 &&
     statuses[0] === '404'
   );

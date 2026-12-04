@@ -1,6 +1,6 @@
 # Prepare a release candidate
 
-Prepare the candidate in the same CI checkout after its workspace build and both parallel lint and test checks pass. This step produces a local commit and JSON for the image build. Image publication, Git publication and deployment are later stages. [Release pipeline](README.md)
+Prepare the candidate in the same CI checkout after its workspace build and both parallel lint and test checks pass. This step produces a local commit and the JSON input to `ci-cd:release:images`. [Release pipeline](README.md)
 
 ## Select and install the source
 
@@ -110,7 +110,11 @@ For `status: release`, the output contains these fields.
 
 On preparation failure, stop before image builds and keep stderr for diagnosis. Preparation attempts to remove the Changesets input files it created. A failure after versioning starts can leave manifest, changelog or index changes. Inspect `git status`, `git diff` and `git diff --cached`. Restore the identified tracked paths to `source_sha` in both the index and working tree with `git restore --source="$source_sha" --staged --worktree`, passing those paths after `--`. Remove any confirmed leftover generated files. Verify the clean source checkout again before retrying. If the checkout state is uncertain or remote `main` has advanced, start a fresh CI run from the trusted source.
 
-## Check the handoff before building
+## Use the saved handoff
+
+For a release run, pass the saved `candidate.json` and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Keep the saved JSON and build receipts across retries. [Image command and runner prerequisites](pipeline-example.md)
+
+## Check the handoff in the disposable reproduction
 
 Pass the image build’s selected revision to `check_candidate`. It must match the returned SHA and the clean checkout at `preparationDir`. The commit’s sole parent must be the validated source. A failing check stops the build.
 
@@ -138,7 +142,7 @@ image_sha=$(candidate_field candidateSha)
 check_candidate "$image_sha"
 ```
 
-For the image build, archive the full repository tree at `image_sha`. This includes the versioned manifests and excludes ignored output left by source validation. Use the extracted repository root as the Docker context and select `<directory>/Dockerfile` for each returned app. [App Dockerfiles and local image builds](local-stack.md)
+To inspect the image build context in the disposable reproduction, archive the full repository tree at `image_sha`. This includes the versioned manifests and excludes ignored output left by source validation. The image stage uses the extracted repository root as the Docker context and selects `<directory>/Dockerfile` for each returned app. [App Dockerfiles and local image builds](local-stack.md)
 
 ```sh
 git archive --format=tar --output="$handoff_dir/context.tar" "$image_sha"

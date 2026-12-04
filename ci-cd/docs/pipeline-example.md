@@ -1,6 +1,6 @@
 # CI/CD pipeline example
 
-This YAML illustrates job dependencies and runner inputs. The jobs share one checkout of the triggering commit and reuse the installed workspace.
+This provider-neutral YAML shows the pipeline from source validation through production promotion. The jobs share one checkout of the triggering commit and reuse the installed workspace. `capture_json` saves stdout to the named file and reads the result after the command succeeds. Keys prefixed with `planned_` describe future pipeline steps.
 
 ```yaml
 checkout:
@@ -31,41 +31,65 @@ jobs:
       source_sha: event.sha
       source_ref: event.ref
       onboarding_sha: settings.ONBOARDING_SHA
+      release_dir: runner.RELEASE_STATE_DIR
+      receipt_dir: runner.RELEASE_RECEIPT_DIR
+      registry_namespace: settings.REGISTRY_NAMESPACE # registry.example.com/team
     steps:
       - run: >-
           pnpm --silent run ci-cd:release --source-sha "$source_sha"
           --source-ref "$source_ref" --onboarding-sha "$onboarding_sha"
-        capture_json: candidate
+        capture_json:
+          as: candidate
+          file: $release_dir/preparation.json
 
       - if: candidate.status == release
-        planned:
-          registry_login:
-            host: settings.REGISTRY_HOST # registry.example.com
-            username: secrets.REGISTRY_USERNAME
-            token: secrets.REGISTRY_TOKEN
-          env:
-            REGISTRY_NAMESPACE: settings.REGISTRY_NAMESPACE # registry.example.com/team
-          git_identity: release-writer
-          continue: Publish the candidate release
-          output: release_manifest # JSON with verified image digests
+        registry_login:
+          host: settings.REGISTRY_HOST # registry.example.com
+          username: secrets.REGISTRY_USERNAME
+          token: secrets.REGISTRY_TOKEN
+
+      - if: candidate.status == release
+        run: >-
+          pnpm --silent run ci-cd:release:images "$release_dir/preparation.json"
+          --source-sha "$source_sha" --registry-namespace "$registry_namespace"
+          --receipt-dir "$receipt_dir"
+        capture_json:
+          as: verified_images
+          file: $release_dir/verified-images.json
+
+      - if: verified_images.status == release
+        planned_publish_git:
+          atomic: true
+          expected_main: candidate.sourceSha
+          commit: candidate.candidateSha
+          version_tags: candidate.gitTags
+          image_digests: verified_images.images
+          output: published_git
+
+      - if: published_git exists
+        planned_publish_image_aliases:
+          images: verified_images.images
+          output: published_release # published image digests after aliases succeed
 
   development:
     needs: [release]
-    if: release_manifest exists
+    if: published_release exists
     planned_deploy:
       trigger: automatic
-      images: release_manifest
+      images: published_release
 
   production:
     needs: [release, development]
-    if: release_manifest exists
+    if: published_release exists
     planned_deploy:
       trigger: manual
-      images: release_manifest
+      images: published_release
 ```
 
-For a trusted release run, point local `main` at the selected commit. Pass the onboarding SHA while any app needs the baseline, then omit the flag. The release script emits `no-release` on a successful run with no version bumps, so publication and deployment are skipped. [Release command flow](README.md#release-pipeline) · [Candidate prerequisites](release-candidate.md)
+For a trusted release run, point local `main` at the selected commit before preparation. Pass `--onboarding-sha` while any app needs the baseline, then omit the flag. Preparation returns `no-release` when no version bumps are needed, so the run ends before registry login. [Release command flow](README.md#release-pipeline) · [Candidate prerequisites](release-candidate.md)
 
-The release command prepares the local candidate. The planned continuation calls the internal image APIs to push by digest and verify each candidate tag before publishing Git refs atomically and creating version aliases. Use a compatible Buildx builder such as `docker-container` and map the optional `BUILDX_BUILDER` setting to the image API's builder option. The registry holds the images and deployment jobs share the verified digest manifest. [Vite CDN delivery](../../README.md#deploy-the-vite-static-build)
+Save preparation stdout in a trusted runner directory outside the checkout. Pass that file and the source SHA from the triggering event to the image command in the same checkout. Provide an existing, trusted writable receipt directory outside the checkout on storage that survives retries. Keep the preparation file and candidate checkout for retries of the same candidate. The image command archives the candidate commit under the system temporary directory, which must also be outside the checkout and its Git directories. It pushes images directly to the registry.
 
-For candidate tagging, put `crane` v0.22.1 on the runner's `PATH` and configure scoped registry credentials through Docker's configuration or credential helper. Save each build receipt in an existing, trusted writable directory outside the checkout and retain that directory across retries. Allow a single authorized writer per candidate tag or enforce candidate tag immutability in the registry. The tagging API uses the retained build digest to tag content already in the registry, then resolves the tag to verify the digest. A retry accepts an existing tag only when it matches the receipt.
+Use Docker Buildx with a builder that supports pushes by digest, such as `docker-container`. Pass `--builder "$BUILDX_BUILDER"` when the runner selects a named builder. Put `crane` v0.22.1 on the runner’s `PATH` and configure scoped registry credentials through Docker’s configuration or credential helper for both tools. Allow a single authorized writer per candidate tag or enforce candidate tag immutability in the registry. The command saves each build digest in a receipt before writing its candidate tag. A retry accepts an existing tag only when it matches the retained receipt.
+
+The wrapper passes the file and flags to `vpx --silent ci-cd/release.ts --images`. Progress goes to stderr. After all candidate tags resolve to the expected digests, stdout contains one JSON object with `status: release`, `sourceSha`, `candidateSha` and `images`. Each image has `packageName`, `directory`, `version`, `repository`, `candidateTag` and `digest`. Combine `repository` and `digest` as `<repository>@<digest>` for an immutable image reference. An explicit invocation with `no-release` preparation JSON returns `status: no-release` and `sourceSha` without registry access.

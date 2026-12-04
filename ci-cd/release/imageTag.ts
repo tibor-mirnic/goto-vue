@@ -93,6 +93,39 @@ export const saveCandidateImageReceipt = (directory: string, image: CandidateIma
   }
 };
 
+export const candidateImageNeedsBuild = async (
+  image: CandidateImage,
+  { receiptDirectory, registry = candidateTagRegistry }: Options
+) => {
+  try {
+    if (readReceipt(receiptDirectory, image)) return false;
+    if ((await registry.resolve(image.repository, image.candidateTag)) !== undefined) {
+      throw new Error('The existing tag has no trusted build receipt.');
+    }
+    return true;
+  } catch (error) {
+    throw new Error(`Could not check build progress for ${imageReference(image)}. ${String(error)}`, { cause: error });
+  }
+};
+
+export const verifyCandidateTag = async (
+  image: CandidateImage,
+  { receiptDirectory, registry = candidateTagRegistry }: Options
+) => {
+  try {
+    const receipt = readReceipt(receiptDirectory, image);
+    if (!receipt) throw new Error('No trusted build receipt is available.');
+    const resolved = await registry.resolve(image.repository, image.candidateTag);
+    if (resolved === undefined) throw new Error('The candidate tag is absent.');
+    if (resolved !== receipt.digest) {
+      throw new Error(`Verification resolved digest ${resolved}, expected ${receipt.digest}.`);
+    }
+    return receipt;
+  } catch (error) {
+    throw new Error(`Could not verify candidate image ${imageReference(image)}. ${String(error)}`, { cause: error });
+  }
+};
+
 // The caller must serialize authorized writers for this tag or use registry-enforced immutable tags.
 export const publishCandidateTag = async (
   image: CandidateImage,

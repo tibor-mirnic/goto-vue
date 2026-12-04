@@ -9,14 +9,23 @@ import { readImageHandoff } from './imageHandoff.ts';
 type Candidate = Extract<ReturnType<typeof readImageHandoff>, { status: 'release' }>;
 type App = Candidate['apps'][number];
 export type CandidateImageBuild = Readonly<App & { candidateSha: string; digest: string }>;
-type Options = Parameters<typeof readImageHandoff>[1] & {
+type BuildOptions = {
+  cwd: string;
   builder?: string;
   onBuilt?: (image: CandidateImageBuild) => void | Promise<void>;
 };
+type Options = Parameters<typeof readImageHandoff>[1] & BuildOptions;
 
 const isWithin = (parent: string, path: string) => {
   const rel = relative(parent, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+};
+
+export const isWithinCandidateCheckout = (path: string, checkout: string, git: ReturnType<typeof gitIn>) => {
+  const gitPaths = ['--git-dir', '--git-common-dir'].map((arg) =>
+    realpathSync.native(git('rev-parse', '--path-format=absolute', arg).replace(/\n$/, ''))
+  );
+  return [realpathSync.native(checkout), ...gitPaths].some((parent) => isWithin(parent, path));
 };
 
 const checkArchiveAttributes = (
@@ -144,18 +153,11 @@ const readBuildDigest = (path: string) => {
   return digest;
 };
 
-export const buildCandidateImages = async (json: string, options: Options) => {
-  const handoff = readImageHandoff(json, options);
-  if (handoff.status === 'no-release') return handoff;
-
-  const { cwd, builder, onBuilt } = options;
+export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBuilt }: BuildOptions) => {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
   const git = gitIn(cwd, env);
-  const root = realpathSync(tmpdir());
-  const gitPaths = ['--git-dir', '--git-common-dir'].map((arg) =>
-    git('rev-parse', '--path-format=absolute', arg).replace(/\n$/, '')
-  );
-  if ([handoff.preparationDir, ...gitPaths.map((path) => realpathSync(path))].some((path) => isWithin(path, root))) {
+  const root = realpathSync.native(tmpdir());
+  if (isWithinCandidateCheckout(root, handoff.preparationDir, git)) {
     throw new Error(
       'The image build temporary directory must be outside the candidate checkout and its Git directories.'
     );
@@ -187,4 +189,9 @@ export const buildCandidateImages = async (json: string, options: Options) => {
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+};
+
+export const buildCandidateImages = async (json: string, options: Options) => {
+  const handoff = readImageHandoff(json, options);
+  return handoff.status === 'no-release' ? handoff : buildImageHandoff(handoff, options);
 };
