@@ -9,6 +9,7 @@ catalogMode: prefer
 
 catalog:
   '@changesets/assemble-release-plan': ^7.1.0
+  '@changesets/cli': ^3.1.0
   '@changesets/config': ^4.1.0
   '@commitlint/cli': ^21.2.4
   '@commitlint/config-conventional': ^21.2.4

@@ -1,9 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
+
+import * as release from '../../release.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const backend = '@sample/backend';
@@ -181,6 +183,67 @@ test('plans exact versions, subjects, reasons and ordered release refs across di
     `Completed release version calculation for ${featureSha} (${backend}, ${frontend}).`
   ]);
   expect(run(...args).stdout).toBe(result.stdout);
+});
+
+test('writes deterministic Changesets input per affected package in the preparation checkout', async () => {
+  manifest(backendManifest, backend, '0.0.0', { [shared]: 'workspace:*' });
+  const baselineSha = commit('build: share the status input');
+  write(sharedFile, 'correct the shared job status');
+  const sharedFix = 'fix: correct the shared job status';
+  commit(sharedFix);
+  write(backendFile, 'add job retries');
+  const backendFeature = 'feat: add job retries';
+  const sourceSha = commit(backendFeature);
+  const plan = await release.createReleasePlan({ cwd, sourceSha, onboardingSha: baselineSha });
+
+  const preparationDir = mkdtempSync(join(tmpdir(), 'release-inputs-'));
+  try {
+    const changesetDir = join(preparationDir, '.changeset');
+    mkdirSync(changesetDir);
+    release.writeReleaseChangesets({ plan, preparationDir });
+
+    expect(
+      Object.fromEntries(
+        readdirSync(changesetDir).map((file) => [file, readFileSync(join(changesetDir, file), 'utf8')])
+      )
+    ).toEqual({
+      'release-%40sample%2Fbackend.md': `---\n"${backend}": minor\n---\n\n${sharedFix}\n\n${backendFeature}\n`,
+      'release-%40sample%2Ffrontend.md': `---\n"${frontend}": patch\n---\n\n${sharedFix}\n`
+    });
+    expect(() => release.writeReleaseChangesets({ plan, preparationDir })).not.toThrow();
+    expect(existsSync(join(cwd, '.changeset'))).toBe(false);
+  } finally {
+    rmSync(preparationDir, { recursive: true, force: true });
+  }
+});
+
+test('preserves existing Changesets input and writes nothing when a later file conflicts', async () => {
+  write('.dockerignore', '*.tmp\n');
+  const sourceSha = commit('build: exclude temporary files');
+  const plan = await release.createReleasePlan({ cwd, sourceSha, onboardingSha });
+
+  const preparationDir = mkdtempSync(join(tmpdir(), 'release-inputs-'));
+  try {
+    const changesetDir = join(preparationDir, '.changeset');
+    const conflictingFile = 'release-%40sample%2Ffrontend.md';
+    const existing = `---\n"${frontend}": minor\n---\n\nfeat: show job counts\n`;
+    mkdirSync(changesetDir);
+    writeFileSync(join(changesetDir, conflictingFile), existing);
+
+    expect(() => release.writeReleaseChangesets({ plan, preparationDir })).toThrow(conflictingFile);
+    expect(readdirSync(changesetDir)).toEqual([conflictingFile]);
+    expect(readFileSync(join(changesetDir, conflictingFile), 'utf8')).toBe(existing);
+  } finally {
+    rmSync(preparationDir, { recursive: true, force: true });
+  }
+});
+
+test('writes no Changesets input when the plan has no release', async () => {
+  const plan = await release.createReleasePlan({ cwd, sourceSha: onboardingSha, onboardingSha });
+
+  release.writeReleaseChangesets({ plan, preparationDir: cwd });
+
+  expect(existsSync(join(cwd, '.changeset'))).toBe(false);
 });
 
 test('counts a squash once, recognizes the exact planned release and plans a later user fix', () => {

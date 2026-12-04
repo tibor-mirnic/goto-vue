@@ -4,6 +4,7 @@ import { type ReleaseHistory, gitIn, readReleaseHistory } from './release/histor
 import { type ReleasePlan, createReleasePlan } from './release/plan.ts';
 
 export { type ReleaseHistory, type ReleasePlan, createReleasePlan, readReleaseHistory };
+export { writeReleaseChangesets } from './release/changesets.ts';
 export { type CommitImpact, mapReleaseImpact } from './release/impact.ts';
 export { type AppVersionPlan, calculateReleaseVersions } from './release/versions.ts';
 
