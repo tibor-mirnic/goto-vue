@@ -43,7 +43,7 @@ Build, lint and test run in parallel in independent clean workspaces pinned to t
 | Deploy to development         | An automatic deployment of the published image references by digest after release completes.                                                                                                                                                                                                                                                                                                                                                |
 | Promote to production         | A manual promotion of the same published digests.                                                                                                                                                                                                                                                                                                                                                                                           |
 
-The planned image setup uses app Dockerfiles and a three-service Compose environment to verify the production hosts together. The check exercises Vite deep links, API routing from both hosts, and Nuxt’s first server-rendered response backed by the Hono API. [Host behavior and production builds](../../README.md#host-routes)
+The API and Nuxt deployments run their images. The Vite image packages the static build from `apps/vite/dist/`. Both environments extract the Vite files from the same verified image digest for CDN delivery. The CDN serves client routes such as `/palette` and sends same-origin API requests to Hono. [Vite deployment and routing](../../README.md#deploy-the-vite-static-build)
 
 ## Planned failure and retry behavior
 
