@@ -33,7 +33,7 @@ flowchart TD
     History --> Impact["Map each commit to affected images"]
     Impact --> Versions["Calculate the highest bump for each app"]
     Versions --> Changed{"Does any app need a bump?"}
-    Changed -->|Yes| Release["Release plan with versions, title and tags"]
+    Changed -->|Yes| Release["Release plan with versions, commit message and tags"]
     Changed -->|No| Empty["No-release plan with empty release fields"]
 ```
 
@@ -41,32 +41,42 @@ flowchart TD
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Release history             | Committed manifests under `apps/*/package.json` at the source, excluding `*-e2e` directories, plus first-parent history and local tags. | The full manifest package name, baseline SHA, current version and unreleased commits for each deployable app. The range ends at the source SHA and excludes verified release commits. |
 | Image impact                | Each commit’s changes against its first parent and the production workspace dependencies from both revisions.                           | A set of affected app names per commit and a reason for each matching path, including the dependency path when relevant.                                                              |
-| Release version calculation | Image-impacting commits after each app’s own baseline and their Angular-style commit messages.                                          | The highest bump, proposed version and contributing commits per affected app. The Changesets assembler computes the proposed versions from in-memory changesets.                      |
-| Plan output                 | All discovered apps and the calculated release versions.                                                                                | One JSON object with the source SHA, status and ordered app entries. A release includes the exact proposed commit title and ordered Git tags.                                         |
+| Release version calculation | Image-impacting commits after each app’s own baseline and their Conventional Commits messages.                                          | The highest bump, proposed version and contributing commits per affected app. The Changesets assembler computes the proposed versions from in-memory changesets.                      |
+| Plan output                 | All discovered apps and the calculated release versions.                                                                                | One JSON object with the source SHA, status and ordered app entries. A release includes the commit subject, full message and ordered Git tags.                                        |
 
 Each app’s baseline is its latest verified first-parent release commit, and that commit’s manifest supplies the current version. Before the first release, the onboarding commit and its manifest supply the baseline and version. For an app introduced after onboarding, the baseline is the introduction commit’s first parent and the initial manifest supplies the current version. This includes the introduction commit in the range.
 
-A verified release has matching annotated tags, a release title that names the versions, version-only manifest edits and any permitted app changelog edits. Each tag points directly to that commit and carries one `Image: <repository>@sha256:<digest>` annotation. This verification uses local Git metadata. An untagged commit with a release-like title is treated as ordinary work.
+A verified release has matching annotated tags, a message that declares the app versions, version-only manifest edits and any permitted app changelog edits. Each tag points directly to that commit and carries one `Image: <repository>@sha256:<digest>` annotation. The planner also recognizes historical release titles that list the app versions inline. A commit with a release title and unreleased image impact blocks planning if it lacks verified release evidence.
 
 Impact follows file ownership and transitive production dependencies. For example, an edit to the API source affects `@goto/api`, a production edit in `packages/domain/palette-ssr` affects `@goto/nuxt-app`, and a shared production UI edit reaches both hosts. Shared build inputs such as `pnpm-lock.yaml` can affect every app. Identified documentation, tests, Storybook-only files, E2E apps and release orchestration are excluded from image impact. A squash commit is evaluated once against its parent.
 
-A recognized `BREAKING CHANGE` footer proposes a major bump, `feat` proposes a minor bump and other supported types with image impact propose a patch bump. The highest applies per app. An invalid or unsupported commit message blocks planning when the commit affects an app’s unreleased image inputs.
+A `!` in the Conventional Commits header or a recognized `BREAKING CHANGE` footer proposes a major bump. Other image-impacting `feat` commits propose a minor bump, and the remaining supported types, including `chore`, propose a patch bump. The highest applies per app. An unparseable or unsupported commit message blocks planning when the commit affects an app’s unreleased image inputs.
 
 ## Read the result
 
 - `sourceSha` is the commit evaluated. `status` is `release` or `no-release`.
 - `apps` lists every deployable app in package-name order, with `packageName`, `baselineSha`, `currentVersion`, `proposedVersion`, `bump` and `contributions`. Each contribution records the commit `sha`, its `subject` and the impact `reasons`. Entries for apps with no bump have `null` for `proposedVersion` and `bump` and `[]` for `contributions`.
-- `releaseCommitMessage` and `gitTags` use the full package names in package-name order. A `no-release` plan has `null` for `releaseCommitMessage` and `[]` for `gitTags`.
+- `releaseCommitSubject` is `chore: release 1 app` or `chore: release N apps`. `releaseCommitMessage` includes the subject, a blank line and one `<package>:v<version>` entry per app. The entries and `gitTags` use full package names in package-name order. A `no-release` plan sets both commit fields to `null` and `gitTags` to `[]`.
 
-The pinned example proposes `0.0.0` → `0.1.0` for all three apps. The two contributing feature commits, `0bebd41` and `22c2dd7`, changed `package.json`, `pnpm-workspace.yaml` and `pnpm-lock.yaml`. Those paths appear as `workspace` reasons for each app. The release title comes first, followed by the ordered tags.
+The pinned example proposes `0.0.0` → `0.1.0` for all three apps. The two contributing feature commits, `0bebd41` and `22c2dd7`, changed `package.json`, `pnpm-workspace.yaml` and `pnpm-lock.yaml`. Those paths appear as `workspace` reasons for each app. The resulting `releaseCommitMessage` is shown below.
 
 ```text
-chore: release @goto/api:v0.1.0, @goto/nuxt-app:v0.1.0, @goto/vite-app:v0.1.0
+chore: release 3 apps
 
+@goto/api:v0.1.0
+@goto/nuxt-app:v0.1.0
+@goto/vite-app:v0.1.0
+```
+
+The corresponding `gitTags` are listed below.
+
+```text
 @goto/api-v0.1.0
 @goto/nuxt-app-v0.1.0
 @goto/vite-app-v0.1.0
 ```
+
+The commit hook enforces a separate 100-character limit per body line. Each release line holds the full package name and version, so an unusually long package identifier can exceed that limit.
 
 Set `--source-sha` to `6e29b1882db8ea40387f56526257fb165c8912d6`, the same commit as `--onboarding-sha`, to reproduce a successful `no-release` plan.
 

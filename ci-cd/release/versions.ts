@@ -6,6 +6,7 @@ import load from '@commitlint/load';
 import parse from '@commitlint/parse';
 
 import workspaceManifest from '../../package.json' with { type: 'json' };
+import { hasReleaseCommitTitle } from './evidence.ts';
 import type { HistoryCommit, ReleaseHistory } from './history.ts';
 import type { CommitImpact } from './impact.ts';
 
@@ -37,12 +38,18 @@ const loadBumpClassifier = async () => {
   const supportedTypes = rules['type-enum']?.[2];
   if (!parserOptions || !supportedTypes) {
     throw new Error(
-      `Load an Angular parser preset and type enum in ${commitlintConfig} to calculate release versions.`
+      `Load a Conventional Commits parser preset and type enum in ${commitlintConfig} to calculate release versions.`
     );
   }
 
-  return async ({ sha, subject, message }: HistoryCommit, affected: readonly string[]): Promise<ReleaseBump> => {
+  return async (entry: HistoryCommit, affected: readonly string[]): Promise<ReleaseBump> => {
+    const { sha, subject, message } = entry;
     const context = `Commit ${sha} affects ${affected.join(', ')}`;
+    if (hasReleaseCommitTitle(entry)) {
+      throw new Error(
+        `${context}: release title requires verified release evidence for ${JSON.stringify(subject)}. Fetch all tags and verify publication.`
+      );
+    }
     let commit: Awaited<ReturnType<typeof parse>>;
     try {
       commit = await parse(message, undefined, parserOptions);
@@ -52,16 +59,10 @@ const loadBumpClassifier = async () => {
     const stockRevert = commit.revert && commit.header === `Revert "${commit.revert.header}"`;
     const type = stockRevert ? 'revert' : commit.type;
     if (!type || (!stockRevert && !commit.subject?.trim())) {
-      throw new Error(
-        `${context}: expected an Angular conventional commit header, received ${JSON.stringify(subject)}.`
-      );
+      throw new Error(`${context}: expected a Conventional Commits header, received ${JSON.stringify(subject)}.`);
     }
     if (!supportedTypes.includes(type)) {
       throw new Error(`${context}: unsupported commit type ${JSON.stringify(type)} in ${JSON.stringify(subject)}.`);
-    }
-    // The Angular preset parses a header bang even though its lint rule rejects it.
-    if (rules['subject-exclamation-mark']?.[1] === 'never' && commit.header?.endsWith(`!: ${commit.subject}`)) {
-      throw new Error(`${context}: use a BREAKING CHANGE footer for ${JSON.stringify(subject)}.`);
     }
     if (commit.notes.length > 0) return 'major';
     return type === 'feat' ? 'minor' : 'patch';

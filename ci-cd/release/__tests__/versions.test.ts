@@ -95,7 +95,7 @@ test('calculates first patch and minor versions independently from a direct push
   ]);
 });
 
-test('lets an Angular breaking footer win over a feature and fix and retains all contributing commits', async () => {
+test('lets a breaking footer win over a feature and fix and retains all contributing commits', async () => {
   write(backendFile, 'fixed');
   const fix = commit('fix: handle an empty job');
   write(backendFile, 'new feature');
@@ -140,13 +140,19 @@ test('counts the squash commit once for each affected app and uses its message',
   );
 });
 
-test('skips both features and unparseable messages when their changes have no image impact', async () => {
+test('skips features, unparseable messages and unverified release titles with no image impact', async () => {
   write('README.md', 'new guide');
   const feature = commit('feat: describe the new job API');
   write('README.md', 'updated guide');
-  const sourceSha = commit('Correct the example.');
+  const unparseable = commit('Correct the example.');
+  write('README.md', 'new release notes');
+  const inline = commit(`chore: release ${backend}:v1.0.0`);
+  write('README.md', 'updated release notes');
+  const sourceSha = commit(`chore: release 1 app\n\n${backend}:v1.0.0`);
 
   expect(await versions(feature)).toEqual([]);
+  expect(await versions(unparseable)).toEqual([]);
+  expect(await versions(inline)).toEqual([]);
   expect(await versions(sourceSha)).toEqual([]);
 });
 
@@ -182,18 +188,34 @@ test('uses staggered baselines and skips commits only affecting apps that alread
 });
 
 test.each([
-  ['Change the worker.', 'expected an Angular conventional commit header'],
-  ['fix: ', 'expected an Angular conventional commit header'],
-  ['Revert "feat: add a job action"', 'expected an Angular conventional commit header'],
-  ['chore: update the worker', 'unsupported commit type "chore"'],
-  ['unknown: update the worker\n\nBREAKING CHANGE: remove metadata', 'unsupported commit type "unknown"'],
-  ['fix(queue-runner)!: update the worker', 'use a BREAKING CHANGE footer']
+  ['Change the worker.', 'expected a Conventional Commits header'],
+  ['fix: ', 'expected a Conventional Commits header'],
+  ['Revert "feat: add a job action"', 'expected a Conventional Commits header'],
+  [`chore: release 1 app\n${backend}:v1.0.0`, 'release title requires verified release evidence'],
+  ['unknown: update the worker\n\nBREAKING CHANGE: remove metadata', 'unsupported commit type "unknown"']
 ])('fails with the commit and app context for an image change with message %j', async (message, detail) => {
   write(backendFile, 'changed worker');
   const sha = commit(message);
 
   await expect(versions(sha)).rejects.toThrow(`Commit ${sha} affects ${backend}: ${detail}`);
 });
+
+test.each(['fix(queue-runner)!: update the worker', 'feat!: change the job format'])(
+  'counts an image-affecting breaking header as a major bump for %j',
+  async (subject) => {
+    write(backendFile, 'changed worker');
+    const sha = commit(subject);
+
+    expect(await versions(sha)).toEqual([
+      expect.objectContaining({
+        packageName: backend,
+        bump: 'major',
+        proposedVersion: '1.0.0',
+        contributions: [{ sha, subject, reasons: appReason(backendFile) }]
+      })
+    ]);
+  }
+);
 
 test('counts a stock Git revert as a patch when it changes an image', async () => {
   write(backendFile, 'new job action');
@@ -213,7 +235,7 @@ test('counts a stock Git revert as a patch when it changes an image', async () =
 });
 
 test('treats other recognized image-affecting types as patch changes', async () => {
-  const types = ['build', 'ci', 'docs', 'fix', 'perf', 'refactor', 'revert', 'style', 'test'];
+  const types = ['build', 'chore', 'ci', 'docs', 'fix', 'perf', 'refactor', 'revert', 'style', 'test'];
   const shas = types.map((type) => {
     write(backendFile, type);
     return commit(`${type}: update the worker`);
@@ -222,6 +244,20 @@ test('treats other recognized image-affecting types as patch changes', async () 
   const result = await versions(shas.at(-1)!);
   expect(result).toEqual([expect.objectContaining({ packageName: backend, bump: 'patch', proposedVersion: '0.0.1' })]);
   expect(result[0].contributions.map(({ sha }) => sha)).toEqual(shas);
+});
+
+test('counts routine release maintenance with a version reference as a patch', async () => {
+  write(backendFile, 'updated maintenance configuration');
+  const subject = `chore: release notes for ${backend}:v1.0.0`;
+  const sha = commit(subject);
+
+  expect(await versions(sha)).toEqual([
+    expect.objectContaining({
+      packageName: backend,
+      bump: 'patch',
+      contributions: [{ sha, subject, reasons: appReason(backendFile) }]
+    })
+  ]);
 });
 
 test('reports version arithmetic that would exceed the SemVer library’s numeric range', async () => {

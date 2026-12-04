@@ -1,4 +1,4 @@
-import { formatReleaseCommitMessage, formatReleaseTag } from './evidence.ts';
+import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { readReleaseHistory } from './history.ts';
 import { mapReleaseImpact } from './impact.ts';
 import { type AppVersionPlan, calculateReleaseVersions } from './versions.ts';
@@ -13,8 +13,8 @@ export type ReleasePlan = {
   sourceSha: string;
   apps: readonly (AppVersionPlan | UnaffectedApp)[];
 } & (
-  | { status: 'release'; releaseCommitMessage: string; gitTags: readonly string[] }
-  | { status: 'no-release'; releaseCommitMessage: null; gitTags: readonly [] }
+  | { status: 'release'; releaseCommitSubject: string; releaseCommitMessage: string; gitTags: readonly string[] }
+  | { status: 'no-release'; releaseCommitSubject: null; releaseCommitMessage: null; gitTags: readonly [] }
 );
 
 type Stage = 'release history' | 'image impact' | 'release version calculation';
@@ -57,13 +57,20 @@ export const createReleasePlan = async (
   });
   const { sourceSha } = history;
   if (releases.length === 0) {
-    return { sourceSha, status: 'no-release', apps, releaseCommitMessage: null, gitTags: [] };
+    return {
+      sourceSha,
+      status: 'no-release',
+      apps,
+      releaseCommitSubject: null,
+      releaseCommitMessage: null,
+      gitTags: []
+    };
   }
   return {
     sourceSha,
     status: 'release',
     apps,
-    releaseCommitMessage: formatReleaseCommitMessage(releases),
+    ...formatReleaseCommit(releases),
     gitTags: releases.map(({ packageName, proposedVersion }) => formatReleaseTag(packageName, proposedVersion))
   };
 };

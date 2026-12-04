@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
@@ -58,6 +58,15 @@ const run = (...args: string[]) =>
     env: gitEnvironment
   });
 
+const runHook = (message: string) => {
+  write('message', `${message}\n`);
+  return spawnSync(join(root, '.vite-hooks/commit-msg'), [join(cwd, 'message')], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...gitEnvironment, PATH: [join(root, 'node_modules/.bin'), gitEnvironment.PATH].join(delimiter) }
+  });
+};
+
 const readPlan = (result: ReturnType<typeof run>) => {
   expect(result.status, result.stderr).toBe(0);
   return JSON.parse(result.stdout);
@@ -84,6 +93,36 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+
+test('the commit-msg hook accepts a 77-character release title', () => {
+  const title = 'chore: release @sample/api:v1.0.0, @sample/site:v1.0.0, @sample/worker:v1.0.0';
+  expect(title).toHaveLength(77);
+  const result = runHook(title);
+
+  expect(result.status, result.stderr || result.stdout).toBe(0);
+});
+
+test('the commit-msg hook accepts the planned message for a large release', () => {
+  const services = Array.from({ length: 12 }, (_, index) => `worker-${String(index).padStart(2, '0')}`);
+  for (const service of services) manifest(`apps/${service}/package.json`, `@sample/${service}`);
+  const sourceSha = commit('feat: introduce queue workers');
+  const plan = readPlan(run('--onboarding-sha', onboardingSha, '--source-sha', sourceSha));
+  const subject = 'chore: release 12 apps';
+  const entries = services.map((service) => `@sample/${service}:v0.1.0`);
+  expect(`chore: release ${entries.join(', ')}`.length).toBeGreaterThan(100);
+  expect(plan.releaseCommitSubject).toBe(subject);
+  expect(plan.releaseCommitMessage).toBe(`${subject}\n\n${entries.join('\n')}`);
+  const result = runHook(plan.releaseCommitMessage);
+
+  expect(result.status, result.stderr || result.stdout).toBe(0);
+});
+
+test('the commit-msg hook rejects an unknown commit type', () => {
+  const result = runHook('unknown: update the worker');
+
+  expect(result.status).toBe(1);
+  expect(result.stdout).toContain('type-enum');
+});
 
 test('plans exact versions, subjects, reasons and ordered release refs across direct mixed changes', () => {
   write(backendFile, 'validate incoming jobs');
@@ -126,7 +165,8 @@ test('plans exact versions, subjects, reasons and ordered release refs across di
         ]
       }
     ],
-    releaseCommitMessage: `chore: release ${backend}:v0.0.1, ${frontend}:v0.1.0`,
+    releaseCommitSubject: 'chore: release 2 apps',
+    releaseCommitMessage: `chore: release 2 apps\n\n${backend}:v0.0.1\n${frontend}:v0.1.0`,
     gitTags: [`${backend}-v0.0.1`, `${frontend}-v0.1.0`]
   });
   expect(result.stderr).toContain(featureSha);
@@ -171,6 +211,7 @@ test('counts a squash once, recognizes the exact planned release and plans a lat
     sourceSha: releaseSha,
     status: 'no-release',
     apps: [noReleaseApp(backend, releaseSha, '0.1.0'), noReleaseApp(frontend, releaseSha, '0.1.0')],
+    releaseCommitSubject: null,
     releaseCommitMessage: null,
     gitTags: []
   });
@@ -192,7 +233,8 @@ test('counts a squash once, recognizes the exact planned release and plans a lat
       },
       noReleaseApp(frontend, releaseSha, '0.1.0')
     ],
-    releaseCommitMessage: `chore: release ${backend}:v0.1.1`,
+    releaseCommitSubject: 'chore: release 1 app',
+    releaseCommitMessage: `chore: release 1 app\n\n${backend}:v0.1.1`,
     gitTags: [`${backend}-v0.1.1`]
   });
 });
@@ -221,6 +263,7 @@ test('preserves refs, the index and a dirty checkout on a no-release preview', (
     sourceSha,
     status: 'no-release',
     apps: [noReleaseApp(backend, onboardingSha, '0.0.0'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
+    releaseCommitSubject: null,
     releaseCommitMessage: null,
     gitTags: []
   });
@@ -240,9 +283,12 @@ test('fails without planner JSON for an invalid source or missing onboarding', (
   }
 });
 
-test('the Vite+ preview sees verified release tags added to the same source commit', () => {
+test.each([
+  ['inline', `chore: release ${backend}:v0.0.1`],
+  ['multiline', `chore: release 1 app\n\n${backend}:v0.0.1`]
+])('the Vite+ preview requires verified tags for the same %s release commit', (_name, message) => {
   manifest(backendManifest, backend, '0.0.1');
-  const sourceSha = commit(`chore: release ${backend}:v0.0.1`);
+  const sourceSha = commit(message);
   const preview = () =>
     spawnSync(join(root, 'node_modules/.bin/vp'), ['run', 'ci-cd:plan', '--onboarding-sha', onboardingSha], {
       cwd: root,
@@ -259,6 +305,7 @@ test('the Vite+ preview sees verified release tags added to the same source comm
       sourceSha,
       status: 'no-release',
       apps: [noReleaseApp(backend, sourceSha, '0.0.1'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
+      releaseCommitSubject: null,
       releaseCommitMessage: null,
       gitTags: []
     });
@@ -267,6 +314,8 @@ test('the Vite+ preview sees verified release tags added to the same source comm
   git('tag', '-d', tag);
   const untagged = preview();
   expect(untagged.status, untagged.stderr).toBe(1);
-  expect(untagged.stderr).toContain(`Commit ${sourceSha} affects ${backend}: unsupported commit type "chore"`);
+  expect(untagged.stderr).toContain(
+    `Commit ${sourceSha} affects ${backend}: release title requires verified release evidence`
+  );
   expect(untagged.stdout).not.toContain('"sourceSha"');
 });

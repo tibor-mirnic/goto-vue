@@ -192,7 +192,7 @@ catalogs:
     '@commitlint/cli':
       specifier: ^21.2.4
       version: 21.2.4
-    '@commitlint/config-angular':
+    '@commitlint/config-conventional':
       specifier: ^21.2.4
       version: 21.2.4
     '@commitlint/load':
@@ -284,7 +284,7 @@ importers:
       '@commitlint/cli':
         specifier: 'catalog:'
         version: 21.2.4(conventional-commits-parser@7.1.4)(typescript@7.0.2)
-      '@commitlint/config-angular':
+      '@commitlint/config-conventional':
         specifier: 'catalog:'
         version: 21.2.4
       '@commitlint/load':
@@ -737,14 +737,6 @@ packages:
     resolution: {integrity: sha512-g3M/wrQdElqGH5vROIeL2QiYIxrzqUkhCgsDyDlWfKEyQdCt10OyMB28W2cJtpZ+VNGMvmaN923infr1hOfyrg==}
     engines: {node: '>=22.12.0'}
     hasBin: true
-
-  '@commitlint/config-angular-type-enum@21.0.1':
-    resolution: {integrity: sha512-xTQlgHTaQyXfFpPI3w2dI7ppuTDWmF++1W/kgNohRpxhBzAoJxc6Q/2P7EjvJodtVl7+38xHyu0STtV4ERXdhg==}
-    engines: {node: '>=22.12.0'}
-
-  '@commitlint/config-angular@21.2.4':
-    resolution: {integrity: sha512-t+KYwW7x3hnWCrlzwGXrJePAs352f1VYPA+1G0XYgi81dMR5hWAJbO4XFe4l3BSjY/Ju2XBOUk8VksNdiIP72g==}
-    engines: {node: '>=22.12.0'}
 
   '@commitlint/config-conventional@21.2.4':
     resolution: {integrity: sha512-IRldtwgNmR0SySR7wizFbhRmq45lPt6H3XCNTMyVN7jrPLgi8JlTRR6Eg1HLWUQt9P1Lh3k6eY25ilDa47EE6w==}
@@ -5506,12 +5498,6 @@ snapshots:
       - conventional-commits-filter
       - conventional-commits-parser
       - typescript
-
-  '@commitlint/config-angular-type-enum@21.0.1': {}
-
-  '@commitlint/config-angular@21.2.4':
-    dependencies:
-      '@commitlint/config-angular-type-enum': 21.0.1
 
   '@commitlint/config-conventional@21.2.4':
     dependencies:

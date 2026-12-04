@@ -41,7 +41,7 @@ Use arrow functions for implementations, including callbacks, object methods and
 
 ## Plan app releases
 
-The read-only `ci-cd:plan` task previews version bumps, the release commit title and Git tags for the deployable apps. [Planner commands and example output](ci-cd/docs/release-planner.md) · [Planned release and deployment pipeline](ci-cd/docs/README.md)
+The read-only `ci-cd:plan` task previews version bumps, the full release commit message and Git tags for the deployable apps. [Planner commands and example output](ci-cd/docs/release-planner.md) · [Planned release and deployment pipeline](ci-cd/docs/README.md)
 
 ## Host routes
 
@@ -206,7 +206,7 @@ pnpm exec vp run ready
 Installation runs the root `prepare` script to register the hooks in `.vite-hooks/`. If a hook fails to run, check `vp hooks status` for the installed dispatcher at `.vite-hooks/_` and the three project hooks. Run `vp run prepare` to repeat setup. For runtime or package-manager problems, the global CLI provides `vp env doctor`.
 
 - **Pre-commit** lints and formats staged JavaScript, TypeScript and Vue files under `apps/` and `packages/`, preserving unstaged edits. It merges duplicate imports and sorts named imports while preserving declaration order. Remove unused TypeScript imports manually. Use named exports in app and library source.
-- **Commit-msg** validates Angular-style messages with commitlint. Use an imperative subject and an optional lowercase scope, for example `docs: document the developer workflow` or `fix(vite-app): update the counter label`.
+- **Commit-msg** validates Conventional Commits with `@commitlint/config-conventional`. Use an imperative subject and an optional scope within the 100-character header limit. Mark a breaking change with `!` after the type or scope or with a `BREAKING CHANGE` footer. A documentation update can use `docs: document the developer workflow` and a scoped fix can use `fix(vite-app): update the counter label`.
 - **Pre-push** runs package unit tests. A failure blocks the push. Use `vp run -r test` to reproduce it.
 
 ## Tooling decisions

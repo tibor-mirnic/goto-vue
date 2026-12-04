@@ -8,8 +8,9 @@ export type AppManifest = {
 export type AppManifests = ReadonlyMap<string, { path: string; manifest: AppManifest }>;
 
 export const versionPattern = '(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)';
+export const packageNamePattern = '(?:@[a-z0-9._-]+/)?[a-z0-9_-][a-z0-9._-]*';
 const version = new RegExp(`^${versionPattern}$`);
-const packageName = /^(?:@[a-z0-9._-]+\/)?[a-z0-9_-][a-z0-9._-]*$/;
+const packageName = new RegExp(`^${packageNamePattern}$`);
 
 export const readManifest = (git: Git, location: string, object = location): AppManifest => {
   const content = git('cat-file', 'blob', object);

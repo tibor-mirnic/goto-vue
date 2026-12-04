@@ -224,6 +224,24 @@ test('accepts a complete multi-app release and needs no onboarding after every a
   }
 });
 
+test.each([
+  ['count', 'chore: release 1 app\n\n@sample/api:v0.1.0\n@sample/vite:v0.1.0', /app count/i],
+  ['plural', 'chore: release 2 app\n\n@sample/api:v0.1.0\n@sample/vite:v0.1.0', /app count/i],
+  ['separator', 'chore: release 2 apps\n@sample/api:v0.1.0\n@sample/vite:v0.1.0', /blank line/i],
+  ['duplicate', 'chore: release 2 apps\n\n@sample/api:v0.1.0\n@sample/api:v0.1.0', /duplicate/i],
+  ['order', 'chore: release 2 apps\n\n@sample/vite:v0.1.0\n@sample/api:v0.1.0', /package-name order/i],
+  ['extra text', 'chore: release 3 apps\n\n@sample/api:v0.1.0\n@sample/vite:v0.1.0\nNotes', /app version/i],
+  ['extra separator', 'chore: release 3 apps\n\n@sample/api:v0.1.0\n\n@sample/vite:v0.1.0', /app version/i]
+] as const)('rejects a multiline release with invalid %s', (_case, message, error) => {
+  manifest('api', '0.1.0');
+  manifest('vite', '0.1.0');
+  const sourceSha = commit('-m', message);
+  tag('@sample/api-v0.1.0');
+  tag('@sample/vite-v0.1.0');
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(error);
+});
+
 test('requires explicit onboarding for every app without a first-parent release', () => {
   manifest('api', '0.0.1');
   const sourceSha = commit('-m', 'chore: release @sample/api:v0.0.1');

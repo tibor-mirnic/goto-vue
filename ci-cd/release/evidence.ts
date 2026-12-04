@@ -1,19 +1,36 @@
-import { type AppManifest, type AppManifests, type Git, readManifest, versionPattern } from './manifests.ts';
+import type { HistoryCommit } from './history.ts';
+import {
+  type AppManifest,
+  type AppManifests,
+  type Git,
+  packageNamePattern,
+  readManifest,
+  versionPattern
+} from './manifests.ts';
 
-export type ReleaseCommit = {
-  sha: string;
-  parentSha: string | undefined;
-  subject: string;
-};
-
-const releaseEntry = new RegExp(`^([^:]+):v(${versionPattern})$`);
+const releaseEntry = new RegExp(`^(${packageNamePattern}):v(${versionPattern})$`);
 const releaseTag = new RegExp(`^(.+)-v${versionPattern}$`);
 const releaseTitle = 'chore: release ';
+const countedReleaseTitle = new RegExp(`^${releaseTitle}[0-9]+ apps?$`);
 
-export const formatReleaseCommitMessage = (apps: readonly { packageName: string; proposedVersion: string }[]) =>
-  `${releaseTitle}${apps.map(({ packageName, proposedVersion }) => `${packageName}:v${proposedVersion}`).join(', ')}`;
+const formatReleaseCommitSubject = (count: number) => `${releaseTitle}${count} ${count === 1 ? 'app' : 'apps'}`;
+
+export const formatReleaseCommit = (apps: readonly { packageName: string; proposedVersion: string }[]) => {
+  const releaseCommitSubject = formatReleaseCommitSubject(apps.length);
+  const body = apps.map(({ packageName, proposedVersion }) => `${packageName}:v${proposedVersion}`).join('\n');
+  return { releaseCommitSubject, releaseCommitMessage: `${releaseCommitSubject}\n\n${body}` };
+};
 
 export const formatReleaseTag = (packageName: string, version: string) => `${packageName}-v${version}`;
+
+const inlineReleaseEntries = (subject: string) =>
+  subject.startsWith(releaseTitle) ? subject.slice(releaseTitle.length).split(', ') : [];
+
+export const hasReleaseCommitTitle = ({ message, subject }: HistoryCommit) => {
+  if (countedReleaseTitle.test(message.split('\n', 1)[0])) return true;
+  const entries = inlineReleaseEntries(subject);
+  return entries.length > 0 && entries.every((entry) => releaseEntry.test(entry));
+};
 
 const imageAnnotation =
   /^Image: [a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$/;
@@ -60,29 +77,48 @@ type AppRelease = {
   expectedVersion: string;
 };
 
-const readReleaseVersions = (git: Git, commit: ReleaseCommit, tags: readonly ReleaseTag[], manifests: AppManifests) => {
+const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly ReleaseTag[], manifests: AppManifests) => {
   const versions = new Map<string, AppRelease>();
-  const subject = commit.subject;
-  const entries = subject.startsWith(releaseTitle) ? subject.slice(releaseTitle.length).split(', ') : [];
+  const { message, sha, subject } = commit;
+  // Git normally appends a newline to the commit message.
+  const [title, separator, ...body] = message.replace(/\n$/, '').split('\n');
+  const counted = countedReleaseTitle.test(title);
+  const entries = counted ? body : inlineReleaseEntries(subject);
+  if (counted && separator !== '') {
+    throw releaseError(sha, 'Separate the release title and the app versions with a blank line.');
+  }
+  if (counted && (entries.length === 0 || title !== formatReleaseCommitSubject(entries.length))) {
+    throw releaseError(sha, 'The release title must declare the correct app count for the versions in the body.');
+  }
   if (entries.length === 0) {
     throw releaseError(
-      commit.sha,
+      sha,
       `The release title must declare the app versions for ${tags.map(({ name }) => name).join(', ')}.`
     );
   }
   for (const entry of entries) {
     const match = releaseEntry.exec(entry);
     if (!match || versions.has(match[1])) {
-      throw releaseError(commit.sha, `Invalid or duplicate app version ${JSON.stringify(entry)} in the release title.`);
+      throw releaseError(
+        sha,
+        `Invalid or duplicate app version ${JSON.stringify(entry)} in the release ${counted ? 'body' : 'title'}.`
+      );
     }
     const app = manifests.get(match[1]);
     if (!app) {
       throw releaseError(
-        commit.sha,
-        `Release title names ${match[1]}, which has no deployable app manifest at this commit.`
+        sha,
+        `Release message names ${match[1]}, which has no deployable app manifest at this commit.`
       );
     }
     versions.set(match[1], { ...app, expectedVersion: match[2] });
+  }
+  const packageNames = [...versions.keys()];
+  if (
+    counted &&
+    packageNames.some((name, index) => index > 0 && packageNames[index - 1].localeCompare(name, 'en') > 0)
+  ) {
+    throw releaseError(sha, 'List the app versions in package-name order in the release body.');
   }
 
   const expectedTags = new Set(
@@ -122,7 +158,7 @@ const readReleaseVersions = (git: Git, commit: ReleaseCommit, tags: readonly Rel
 
 const verifyReleaseChanges = (
   git: Git,
-  { sha, parentSha }: ReleaseCommit,
+  { sha, parentSha }: HistoryCommit,
   versions: ReadonlyMap<string, AppRelease>
 ) => {
   if (!parentSha) throw releaseError(sha, 'A release commit requires a parent with the previous app versions.');
@@ -174,7 +210,7 @@ const verifyReleaseChanges = (
 
 export const findReleases = (
   git: Git,
-  history: readonly ReleaseCommit[],
+  history: readonly HistoryCommit[],
   manifestsAt: (sha: string) => AppManifests
 ) => {
   const allTags = releaseTagsByCommit(git, new Set(history.map(({ sha }) => sha)));

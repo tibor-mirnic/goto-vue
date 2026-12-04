@@ -28,7 +28,7 @@
     "@changesets/assemble-release-plan": "catalog:",
     "@changesets/config": "catalog:",
     "@commitlint/cli": "catalog:",
-    "@commitlint/config-angular": "catalog:",
+    "@commitlint/config-conventional": "catalog:",
     "@commitlint/load": "catalog:",
     "@commitlint/parse": "catalog:",
     "@storybook/addon-docs": "catalog:",
