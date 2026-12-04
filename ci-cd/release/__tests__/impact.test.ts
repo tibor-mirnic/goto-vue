@@ -222,7 +222,7 @@ test('reports an invalid pnpm workspace file with its revision and path', () => 
 test('filters release-only root script edits and counts unrelated root changes', () => {
   write('package.json', JSON.stringify({ private: true }));
   commit();
-  write('package.json', JSON.stringify({ private: true, scripts: { 'ci-cd:test': 'vp test run ci-cd/' } }));
+  write('package.json', JSON.stringify({ private: true, scripts: { 'ci-cd:release:test': 'vp test run ci-cd/' } }));
   write('ci-cd/newStage.ts');
   const orchestration = commit();
   write('package.json', JSON.stringify({ private: true, engines: { node: '>=24' } }));

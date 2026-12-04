@@ -1,6 +1,6 @@
 # Prepare a release candidate
 
-Prepare the candidate in the same CI checkout that passed lint, test and build. This step produces a local commit and JSON for the image build. Image publication, Git publication and deployment are later stages. [Release pipeline](README.md)
+Prepare the candidate in the same CI checkout after its workspace build and both parallel lint and test checks pass. This step produces a local commit and JSON for the image build. Image publication, Git publication and deployment are later stages. [Release pipeline](README.md)
 
 ## Select and install the source
 
@@ -37,10 +37,11 @@ The frozen install supplies the workspace dependencies, `vp` and `vpx`, the Chan
 
 ## Validate the source
 
-Generate the workspace package exports consumed by the source checks. The `@goto/nuxt-app^...` selector builds the four workspace libraries in Nuxt’s dependency graph. Then run the read-only formatting, lint and native TypeScript checks in parallel with the root unit tests, which include the CI/CD tests. The full build waits for both results. Run the workspace Vue type checks as part of build validation.
+Build the workspace once to generate the package exports, then run the Vue type checks. Run formatting, lint and native TypeScript checks in parallel with the root unit tests, including the CI/CD tests. Both checks must pass before preparation. The pipeline example uses root pnpm scripts for these jobs. The commands below also work with the pinned reproduction revision. [CI/CD pipeline example](pipeline-example.md)
 
 ```sh
-pnpm exec vp run --filter '@goto/nuxt-app^...' --concurrency-limit 1 build
+pnpm exec vp run -r build
+pnpm exec vp run -r vue:typecheck
 
 pnpm exec vp check &
 lint_pid=$!
@@ -50,9 +51,6 @@ validation_status=0
 wait "$lint_pid" || validation_status=1
 wait "$test_pid" || validation_status=1
 test "$validation_status" -eq 0
-
-pnpm exec vp run -r build
-pnpm exec vp run -r vue:typecheck
 ```
 
 ## Prepare the candidate
@@ -71,7 +69,7 @@ release() {
 
 ### Save evidence for a disposable reproduction
 
-For a disposable reproduction, use a remote initialized from a full source clone with its tags. Source `b5795b687dfee06a887c3f40d5c4b5039d896659` and the original onboarding SHA plan version `0.1.0` for `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app`. Record the exit status and logs for the single install, both parallel checks and build for that source. Save the read-only plan and refs before preparation.
+For a disposable reproduction, use a remote initialized from a full source clone with its tags. Source `b5795b687dfee06a887c3f40d5c4b5039d896659` and the original onboarding SHA plan version `0.1.0` for `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app`. Record the exit status and logs for the single install, workspace build and both parallel checks for that source. Save the read-only plan and refs before preparation.
 
 ```sh
 release > "$handoff_dir/plan.json"

@@ -181,5 +181,5 @@ After a clean-stack run, verify the workspace and the focused CI/CD suite using 
 ```bash
 pnpm install --frozen-lockfile
 pnpm exec vp run ready
-pnpm exec vp run ci-cd:test
+pnpm run ci-cd:release:test
 ```
