@@ -6,6 +6,7 @@
   "scripts": {
     "prepare": "vp config --no-agent",
     "ready": "vp run -r build && vp run check && vp run -r test",
+    "ci-cd:test": "vp test run ci-cd/",
     "dev": "vp run @goto/vite-app#dev",
     "dev:api": "vp run --no-cache @goto/api#dev",
     "dev:nuxt": "vp run @goto/nuxt-app#dev",
