@@ -1,0 +1,33 @@
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+
+  nuxt:
+    build:
+      context: ..
+      dockerfile: apps/nuxt/Dockerfile
+    environment:
+      API_URL: http://api:4000
+      ENABLE_MOCK_API: 'false'
+    depends_on:
+      - api
+    ports:
+      - '127.0.0.1:${NUXT_PORT:-3000}:3000'
+
+  vite-artifact:
+    build:
+      context: ..
+      dockerfile: apps/vite/Dockerfile
+    scale: 0
+
+  distribution:
+    build:
+      context: ./distribution
+      additional_contexts:
+        vite-artifact: service:vite-artifact
+    depends_on:
+      - api
+    ports:
+      - '127.0.0.1:${DISTRIBUTION_PORT:-8080}:80'
