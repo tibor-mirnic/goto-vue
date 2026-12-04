@@ -39,6 +39,10 @@ For the root commands below, use `pnpm exec vp` in place of `vp` when running th
 
 Use arrow functions for implementations, including callbacks, object methods and class methods. Class constructors and property getters and setters use method syntax. The rule applies only to implementations. [Arrow-function lint rule and examples](tooling/README.md)
 
+## Plan app releases
+
+The read-only `ci-cd:plan` task previews version bumps, the release commit title and Git tags for the deployable apps. [Planner commands and example output](ci-cd/docs/release-planner.md) · [Planned release and deployment pipeline](ci-cd/docs/README.md)
+
 ## Host routes
 
 Vite installs Vue Router in `main.ts` and renders the matched route in `App.vue`. The router redirects `/` to `/palette` and lazy-loads `PaletteRoute.vue`, which imports the palette module and its compiled stylesheet. The sibling `src/routes/private/` directory reserves space for future pages. [Vite router](apps/vite/src/router.ts) · [Vite palette route](apps/vite/src/routes/public/PaletteRoute.vue)

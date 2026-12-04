@@ -1,0 +1,272 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const backend = '@sample/backend';
+const frontend = '@sample/frontend';
+const shared = '@sample/shared';
+const backendManifest = 'apps/queue-runner/package.json';
+const frontendManifest = 'apps/front-office/package.json';
+const backendFile = 'apps/queue-runner/src/worker.ts';
+const sharedFile = 'packages/shared/src/index.ts';
+const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+let cwd: string;
+let onboardingSha: string;
+
+const git = (...args: string[]) =>
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'user.name=Release Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'tag.gpgSign=false',
+      ...args
+    ],
+    { cwd, encoding: 'utf8', env: gitEnvironment, stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+
+const write = (path: string, content: string) => {
+  const file = join(cwd, path);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+};
+
+const manifest = (path: string, name: string, version = '0.0.0', dependencies = {}) =>
+  write(path, JSON.stringify({ name, version, private: true, dependencies }));
+
+const commit = (message: string) => {
+  git('add', '.');
+  git('commit', '-qm', message);
+  return git('rev-parse', 'HEAD');
+};
+
+const run = (...args: string[]) =>
+  spawnSync(join(root, 'node_modules/.bin/vpx'), ['--silent', join(root, 'ci-cd/release.ts'), ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: gitEnvironment
+  });
+
+const readPlan = (result: ReturnType<typeof run>) => {
+  expect(result.status, result.stderr).toBe(0);
+  return JSON.parse(result.stdout);
+};
+
+const noReleaseApp = (packageName: string, baselineSha: string, currentVersion: string) => ({
+  packageName,
+  baselineSha,
+  currentVersion,
+  proposedVersion: null,
+  bump: null,
+  contributions: []
+});
+
+beforeEach(() => {
+  cwd = mkdtempSync(join(tmpdir(), 'release-plan-'));
+  git('init', '-qb', 'main');
+  write('pnpm-workspace.yaml', 'packages: [apps/*, packages/*]\n');
+  manifest(backendManifest, backend);
+  manifest(frontendManifest, frontend, '0.0.0', { [shared]: 'workspace:*' });
+  manifest('packages/shared/package.json', shared);
+  manifest('apps/front-office-e2e/package.json', '@sample/end-to-end');
+  onboardingSha = commit('build: establish a workspace');
+});
+
+afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+
+test('plans exact versions, subjects, reasons and ordered release refs across direct mixed changes', () => {
+  write(backendFile, 'validate incoming jobs');
+  const fix = 'fix(frontend): reject empty jobs';
+  const fixSha = commit(fix);
+  write(sharedFile, 'add job status');
+  write('apps/front-office-e2e/test.ts', 'check job status');
+  write('README.md', 'describe job status');
+  const feature = 'feat(backend): show job status';
+  const featureSha = commit(feature);
+  write('README.md', 'clarify the new guide');
+  commit('feat: clarify the status guide');
+
+  const args = ['--onboarding-sha', onboardingSha, '--source-sha', featureSha];
+  const result = run(...args);
+  expect(readPlan(result)).toEqual({
+    sourceSha: featureSha,
+    status: 'release',
+    apps: [
+      {
+        packageName: backend,
+        baselineSha: onboardingSha,
+        currentVersion: '0.0.0',
+        proposedVersion: '0.0.1',
+        bump: 'patch',
+        contributions: [{ sha: fixSha, subject: fix, reasons: [{ kind: 'app', path: backendFile }] }]
+      },
+      {
+        packageName: frontend,
+        baselineSha: onboardingSha,
+        currentVersion: '0.0.0',
+        proposedVersion: '0.1.0',
+        bump: 'minor',
+        contributions: [
+          {
+            sha: featureSha,
+            subject: feature,
+            reasons: [{ kind: 'dependency', path: sharedFile, dependencyPath: [frontend, shared] }]
+          }
+        ]
+      }
+    ],
+    releaseCommitMessage: `chore: release ${backend}:v0.0.1, ${frontend}:v0.1.0`,
+    gitTags: [`${backend}-v0.0.1`, `${frontend}-v0.1.0`]
+  });
+  expect(result.stderr).toContain(featureSha);
+  expect(result.stderr).toContain(backend);
+  expect(result.stderr).toContain(frontend);
+  expect(result.stderr.split('\n').filter((line) => /^(Starting|Completed)/.test(line))).toEqual([
+    `Starting release history for ${featureSha}.`,
+    `Completed release history for ${featureSha} (${backend}, ${frontend}).`,
+    `Starting image impact for ${featureSha}.`,
+    `Completed image impact for ${featureSha} (${backend}, ${frontend}).`,
+    `Starting release version calculation for ${featureSha}.`,
+    `Completed release version calculation for ${featureSha} (${backend}, ${frontend}).`
+  ]);
+  expect(run(...args).stdout).toBe(result.stdout);
+});
+
+test('counts a squash once, recognizes the exact planned release and plans a later user fix', () => {
+  git('switch', '-qc', 'feature');
+  write(backendFile, 'first jobs draft');
+  commit('refactor: sketch the job handler');
+  write(backendFile, 'final jobs logic');
+  write(sharedFile, 'new frontend data');
+  commit('build: finish the job handler');
+  git('switch', '-q', 'main');
+  git('merge', '--squash', 'feature');
+  const subject = 'feat: show job information';
+  const squashSha = commit(subject);
+
+  const proposal = readPlan(run('--onboarding-sha', onboardingSha));
+  expect(proposal.sourceSha).toBe(squashSha);
+  for (const app of proposal.apps) {
+    expect(app.contributions).toEqual([expect.objectContaining({ sha: squashSha, subject })]);
+  }
+  manifest(backendManifest, backend, '0.1.0');
+  manifest(frontendManifest, frontend, '0.1.0', { [shared]: 'workspace:*' });
+  const releaseSha = commit(proposal.releaseCommitMessage);
+  for (const tag of proposal.gitTags) {
+    git('tag', '-am', `Image: registry.example.test/team/image@sha256:${'a'.repeat(64)}`, tag);
+  }
+
+  expect(readPlan(run())).toEqual({
+    sourceSha: releaseSha,
+    status: 'no-release',
+    apps: [noReleaseApp(backend, releaseSha, '0.1.0'), noReleaseApp(frontend, releaseSha, '0.1.0')],
+    releaseCommitMessage: null,
+    gitTags: []
+  });
+
+  write(backendFile, 'correct jobs logic');
+  const fix = 'fix: correct job information';
+  const sourceSha = commit(fix);
+  expect(readPlan(run())).toEqual({
+    sourceSha,
+    status: 'release',
+    apps: [
+      {
+        packageName: backend,
+        baselineSha: releaseSha,
+        currentVersion: '0.1.0',
+        proposedVersion: '0.1.1',
+        bump: 'patch',
+        contributions: [{ sha: sourceSha, subject: fix, reasons: [{ kind: 'app', path: backendFile }] }]
+      },
+      noReleaseApp(frontend, releaseSha, '0.1.0')
+    ],
+    releaseCommitMessage: `chore: release ${backend}:v0.1.1`,
+    gitTags: [`${backend}-v0.1.1`]
+  });
+});
+
+test('preserves refs, the index and a dirty checkout on a no-release preview', () => {
+  write('README.md', 'draft documentation');
+  write('apps/front-office-e2e/test.ts', 'check status');
+  const sourceSha = commit('feat: document and test the service');
+  manifest(backendManifest, '@sample/staged', '9.9.9');
+  git('add', backendManifest);
+  manifest(backendManifest, '@sample/local', '8.8.8');
+  write('untracked.txt', 'local notes');
+  const snapshot = () => ({
+    refs: git('show-ref'),
+    head: readFileSync(join(cwd, '.git/HEAD')),
+    index: readFileSync(join(cwd, '.git/index')),
+    worktree: git('-c', 'core.fsmonitor=false', '--no-optional-locks', 'status', '--porcelain=v1'),
+    diff: git('diff'),
+    backend: readFileSync(join(cwd, backendManifest)),
+    frontend: readFileSync(join(cwd, frontendManifest)),
+    untracked: readFileSync(join(cwd, 'untracked.txt'))
+  });
+  const before = snapshot();
+
+  expect(readPlan(run('--onboarding-sha', onboardingSha))).toEqual({
+    sourceSha,
+    status: 'no-release',
+    apps: [noReleaseApp(backend, onboardingSha, '0.0.0'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
+    releaseCommitMessage: null,
+    gitTags: []
+  });
+  expect(snapshot()).toEqual(before);
+});
+
+test('fails without planner JSON for an invalid source or missing onboarding', () => {
+  for (const [args, error] of [
+    [['--source-sha', 'main'], 'Provide a full commit SHA for source'],
+    [[], 'Supply an explicit onboarding SHA']
+  ] as const) {
+    const result = run(...args);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain(error);
+    expect(result.stderr).toContain('Release planning failed during release history');
+  }
+});
+
+test('the Vite+ preview sees verified release tags added to the same source commit', () => {
+  manifest(backendManifest, backend, '0.0.1');
+  const sourceSha = commit(`chore: release ${backend}:v0.0.1`);
+  const preview = () =>
+    spawnSync(join(root, 'node_modules/.bin/vp'), ['run', 'ci-cd:plan', '--onboarding-sha', onboardingSha], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...gitEnvironment, GIT_DIR: join(cwd, '.git'), GIT_WORK_TREE: cwd }
+    });
+  const tag = `${backend}-v0.0.1`;
+  const annotation = `Image: registry.example.test/team/worker@sha256:${'a'.repeat(64)}`;
+  git('tag', '-am', annotation, tag);
+  for (const result of [preview(), preview()]) {
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain(`Release plan complete for ${sourceSha}`);
+    expect(JSON.parse(result.stdout.slice(result.stdout.indexOf('\n') + 1))).toEqual({
+      sourceSha,
+      status: 'no-release',
+      apps: [noReleaseApp(backend, sourceSha, '0.0.1'), noReleaseApp(frontend, onboardingSha, '0.0.0')],
+      releaseCommitMessage: null,
+      gitTags: []
+    });
+  }
+
+  git('tag', '-d', tag);
+  const untagged = preview();
+  expect(untagged.status, untagged.stderr).toBe(1);
+  expect(untagged.stderr).toContain(`Commit ${sourceSha} affects ${backend}: unsupported commit type "chore"`);
+  expect(untagged.stdout).not.toContain('"sourceSha"');
+});

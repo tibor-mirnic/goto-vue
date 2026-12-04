@@ -9,6 +9,12 @@ export type ReleaseCommit = {
 const releaseEntry = new RegExp(`^([^:]+):v(${versionPattern})$`);
 const releaseTag = new RegExp(`^(.+)-v${versionPattern}$`);
 const releaseTitle = 'chore: release ';
+
+export const formatReleaseCommitMessage = (apps: readonly { packageName: string; proposedVersion: string }[]) =>
+  `${releaseTitle}${apps.map(({ packageName, proposedVersion }) => `${packageName}:v${proposedVersion}`).join(', ')}`;
+
+export const formatReleaseTag = (packageName: string, version: string) => `${packageName}-v${version}`;
+
 const imageAnnotation =
   /^Image: [a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$/;
 
@@ -79,7 +85,9 @@ const readReleaseVersions = (git: Git, commit: ReleaseCommit, tags: readonly Rel
     versions.set(match[1], { ...app, expectedVersion: match[2] });
   }
 
-  const expectedTags = new Set(Array.from(versions, ([name, { expectedVersion }]) => `${name}-v${expectedVersion}`));
+  const expectedTags = new Set(
+    Array.from(versions, ([name, { expectedVersion }]) => formatReleaseTag(name, expectedVersion))
+  );
   for (const tag of tags) {
     if (!expectedTags.delete(tag.name)) {
       throw releaseError(commit.sha, `Unexpected release tag ${tag.name} for title ${JSON.stringify(subject)}.`);
