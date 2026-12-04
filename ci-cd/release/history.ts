@@ -33,7 +33,7 @@ export type ReleaseHistory = {
 
 const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const gitIn =
-  (cwd: string): Git =>
+  (cwd: string, environment = process.env): Git =>
   (...args: string[]) => {
     try {
       return execFileSync('git', ['--no-replace-objects', ...args], {
@@ -41,7 +41,7 @@ export const gitIn =
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' }
+        env: { ...environment, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' }
       });
     } catch (error) {
       const detail =
@@ -52,7 +52,7 @@ export const gitIn =
     }
   };
 
-const requireSha = (name: string, sha: string) => {
+export const requireSha = (name: string, sha: string) => {
   if (!fullSha.test(sha)) throw new Error(`Provide a full commit SHA for ${name}. Received ${JSON.stringify(sha)}.`);
 };
 

@@ -6,6 +6,7 @@ import { type ReleasePlan, createReleasePlan } from './release/plan.ts';
 export { type ReleaseHistory, type ReleasePlan, createReleasePlan, readReleaseHistory };
 export { writeReleaseChangesets } from './release/changesets.ts';
 export { type CommitImpact, mapReleaseImpact } from './release/impact.ts';
+export { prepareReleaseCheckout } from './release/preparation.ts';
 export { type AppVersionPlan, calculateReleaseVersions } from './release/versions.ts';
 
 const usage = 'Usage: vpx --silent ci-cd/release.ts [--source-sha <full SHA>] [--onboarding-sha <full SHA>]';
