@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 
-import type { Workspace, WorkspacePackage } from './releaseWorkspace.ts';
+import type { Workspace, WorkspacePackage } from './workspace.ts';
 
 export const vueTypeTool = 'tooling/vueTsc.cjs';
 

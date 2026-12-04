@@ -4,8 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
-import { readReleaseHistory } from './releaseHistory.ts';
-import { mapReleaseImpact } from './releaseImpact.ts';
+import { mapReleaseImpact, readReleaseHistory } from '../../release.ts';
 
 const api = '@sample/backend';
 const nuxt = '@sample/server-rendered';

@@ -1,10 +1,10 @@
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { usesVueTypeTool, vueTypeTool } from './releaseBuildInputs.ts';
-import { type HistoryCommit, type ReleaseHistory, gitIn } from './releaseHistory.ts';
-import type { Git } from './releaseManifests.ts';
-import { type Workspace, createWorkspaceReader, isE2ePath, productionPaths } from './releaseWorkspace.ts';
+import { usesVueTypeTool, vueTypeTool } from './buildInputs.ts';
+import { type HistoryCommit, type ReleaseHistory, gitIn } from './history.ts';
+import type { Git } from './manifests.ts';
+import { type Workspace, createWorkspaceReader, isE2ePath, productionPaths } from './workspace.ts';
 
 type Reason =
   | { kind: 'app' | 'workspace' | 'unclassified'; path: string }

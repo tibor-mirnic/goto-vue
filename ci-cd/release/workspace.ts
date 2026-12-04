@@ -1,7 +1,7 @@
 import { posix } from 'node:path';
 import { load } from 'js-yaml';
 
-import type { Git } from './releaseManifests.ts';
+import type { Git } from './manifests.ts';
 
 const productionFields = ['dependencies', 'optionalDependencies', 'peerDependencies'] as const;
 const appDirectory = /^apps\/[^/]+$/;

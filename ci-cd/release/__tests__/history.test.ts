@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
-import { readReleaseHistory } from './releaseHistory.ts';
+import { readReleaseHistory } from '../../release.ts';
 
 const apps = ['api', 'nuxt', 'vite'] as const;
 const digest = 'b'.repeat(64);

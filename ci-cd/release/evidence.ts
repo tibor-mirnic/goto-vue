@@ -1,4 +1,4 @@
-import { type AppManifest, type AppManifests, type Git, readManifest, versionPattern } from './releaseManifests.ts';
+import { type AppManifest, type AppManifests, type Git, readManifest, versionPattern } from './manifests.ts';
 
 export type ReleaseCommit = {
   sha: string;

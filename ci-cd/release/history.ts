@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 
-import { type ReleaseCommit, findReleases } from './releaseEvidence.ts';
-import { type AppManifests, type Git, createManifestReader } from './releaseManifests.ts';
+import { type ReleaseCommit, findReleases } from './evidence.ts';
+import { type AppManifests, type Git, createManifestReader } from './manifests.ts';
 
 export type HistoryCommit = ReleaseCommit & {
   message: string;
