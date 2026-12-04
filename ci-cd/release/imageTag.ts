@@ -1,0 +1,134 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+import type { CandidateImageBuild } from './imageBuild.ts';
+import { type CandidateTagRegistry, candidateTagRegistry } from './imageRegistry.ts';
+
+type CandidateImage = Omit<CandidateImageBuild, 'digest'>;
+
+type Options = { receiptDirectory: string; registry?: CandidateTagRegistry };
+
+const imageReference = ({ repository, candidateTag }: CandidateImage) => `${repository}:${candidateTag}`;
+
+const receiptPath = (directory: string, image: CandidateImage) =>
+  join(directory, `${createHash('sha256').update(imageReference(image)).digest('hex')}.json`);
+
+const isDigest = (value: unknown): value is string => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
+
+const hasCode = (error: unknown, code: string) => error instanceof Error && 'code' in error && error.code === code;
+
+const imageIdentity = ({
+  candidateSha,
+  packageName,
+  directory,
+  version,
+  repository,
+  candidateTag
+}: CandidateImage) => ({
+  candidateSha,
+  packageName,
+  directory,
+  version,
+  repository,
+  candidateTag
+});
+
+const readReceipt = (directory: string, image: CandidateImage): CandidateImageBuild | undefined => {
+  let contents;
+  try {
+    contents = readFileSync(receiptPath(directory, image), 'utf8');
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return undefined;
+    throw error;
+  }
+  const receipt: unknown = JSON.parse(contents);
+  if (typeof receipt !== 'object' || receipt === null || !('digest' in receipt) || !isDigest(receipt.digest)) {
+    throw new Error('The retained build receipt has an invalid digest.');
+  }
+  const expected = { ...imageIdentity(image), digest: receipt.digest };
+  if (!isDeepStrictEqual(receipt, expected)) {
+    throw new Error('The retained build receipt does not match the planned candidate image.');
+  }
+  return expected;
+};
+
+// Use an existing, trusted directory outside Git that the runner retains across attempts.
+// Call this with Buildx output in onBuilt, before attempting to publish its tag.
+export const saveCandidateImageReceipt = (directory: string, image: CandidateImageBuild) => {
+  const path = receiptPath(directory, image);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const receipt = { ...imageIdentity(image), digest: image.digest };
+  try {
+    if (!isDigest(receipt.digest)) throw new Error('Expected a top-level image digest from the build.');
+    const file = openSync(temporary, 'wx', 0o600);
+    try {
+      try {
+        writeFileSync(file, `${JSON.stringify(receipt)}\n`);
+        fsyncSync(file);
+      } finally {
+        closeSync(file);
+      }
+      // Linking publishes the complete receipt without replacing any existing build evidence.
+      linkSync(temporary, path);
+    } catch (error) {
+      if (!hasCode(error, 'EEXIST')) throw error;
+      if (!isDeepStrictEqual(readReceipt(directory, image), receipt)) {
+        throw new Error('The build digest conflicts with the retained build receipt.');
+      }
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+    const handle = openSync(directory, 'r');
+    try {
+      fsyncSync(handle);
+    } finally {
+      closeSync(handle);
+    }
+  } catch (error) {
+    throw new Error(`Could not save the build receipt for ${imageReference(image)}. ${String(error)}`, {
+      cause: error
+    });
+  }
+};
+
+// The caller must serialize authorized writers for this tag or use registry-enforced immutable tags.
+export const publishCandidateTag = async (
+  image: CandidateImage,
+  { receiptDirectory, registry = candidateTagRegistry }: Options
+) => {
+  const { repository, candidateTag } = image;
+  try {
+    const observed = await registry.resolve(repository, candidateTag);
+    const receipt = readReceipt(receiptDirectory, image);
+    if (!receipt) throw new Error('No trusted build receipt is available.');
+    const { digest } = receipt;
+    if (observed !== undefined) {
+      if (observed !== digest)
+        throw new Error(`The existing tag digest ${observed} conflicts with build digest ${digest}.`);
+      return receipt;
+    }
+
+    let writeError: Error | undefined;
+    try {
+      await registry.publish(repository, candidateTag, digest);
+    } catch (error) {
+      writeError = error instanceof Error ? error : new Error('The registry write failed.', { cause: error });
+    }
+
+    try {
+      const resolved = await registry.resolve(repository, candidateTag);
+      if (resolved === undefined) throw new Error('The tag is still absent after publication.');
+      if (resolved !== digest) throw new Error(`Verification resolved digest ${resolved}, expected ${digest}.`);
+    } catch (error) {
+      if (writeError) {
+        throw new AggregateError([writeError, error], `Publication failed. ${writeError.message} ${String(error)}`);
+      }
+      throw error;
+    }
+    return receipt;
+  } catch (error) {
+    throw new Error(`Could not verify candidate image ${imageReference(image)}. ${String(error)}`, { cause: error });
+  }
+};

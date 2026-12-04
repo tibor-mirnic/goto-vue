@@ -10,7 +10,7 @@ Build the app images and verify Vite static delivery, Hono and Nuxt SSR together
 
 ## Release pipeline
 
-The release CLI prepares a local candidate, and the image build API pushes candidate images by digest. Candidate tags and registry verification, Git publication, image version aliases and deployment are planned stages.
+The release CLI prepares a local candidate. The internal image APIs push candidate images by digest, then publish and verify candidate tags. Pipeline integration, Git publication, image version aliases and deployment are planned.
 
 ```mermaid
 flowchart TD
