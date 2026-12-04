@@ -1,6 +1,6 @@
 # Release planner
 
-The planner is a read-only dry run. It uses the installed workspace dependencies and reads committed app manifests, history and tags from local Git. It can preview a commit from a dirty checkout. [Planned release pipeline](README.md)
+The planner is a read-only dry run. It uses the installed workspace dependencies and reads committed app manifests, history and tags from local Git. It can preview a commit from a dirty checkout. Use the candidate workflow to prepare a local commit from a validated `main` source. [Prepare a release candidate](release-candidate.md)
 
 ## Run the planner
 
