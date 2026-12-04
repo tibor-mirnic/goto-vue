@@ -2,6 +2,8 @@
 
 The read-only planner is available today. It previews which of `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app` need a version bump and produces a JSON plan. The pipeline below describes the planned steps for building, publishing and deploying those releases. [Run the release planner](release-planner.md)
 
+Build the app images and verify Vite static delivery, Hono and Nuxt SSR together on your machine. [Run the local Compose stack](local-stack.md)
+
 ## Planned pipeline
 
 ```mermaid
