@@ -1,0 +1,39 @@
+# Dependencies and tool caches
+**/node_modules
+**/.pnpm-store
+**/.cache
+**/.vite
+**/.vite-temp
+
+# Generated build and test output
+**/dist
+**/dist-ssr
+**/.nuxt
+**/.nitro
+**/.output
+**/.data
+**/*.tsbuildinfo
+**/storybook-static
+**/coverage
+**/test-results
+**/playwright-report
+**/blob-report
+**/playwright/.auth
+**/logs
+**/*.log
+
+# Git metadata and local settings
+**/.git
+**/.vite-hooks/_
+**/.env
+**/.env.*
+**/.npmrc
+**/*.local
+**/.aws
+**/.agents
+**/.claude
+**/.codex
+**/.fleet
+**/.idea
+**/.vscode
+**/.DS_Store
