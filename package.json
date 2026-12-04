@@ -23,8 +23,12 @@
     "domain-palette-ssr:storybook:build": "vp run @goto/domain-palette-ssr#build-storybook"
   },
   "devDependencies": {
+    "@changesets/assemble-release-plan": "catalog:",
+    "@changesets/config": "catalog:",
     "@commitlint/cli": "catalog:",
     "@commitlint/config-angular": "catalog:",
+    "@commitlint/load": "catalog:",
+    "@commitlint/parse": "catalog:",
     "@storybook/addon-docs": "catalog:",
     "@storybook/vue3-vite": "catalog:",
     "@types/js-yaml": "catalog:",
