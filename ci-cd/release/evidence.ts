@@ -3,6 +3,8 @@ import {
   type AppManifest,
   type AppManifests,
   type Git,
+  appChangelogPath,
+  checkManifestVersionChange,
   packageNamePattern,
   readManifest,
   versionPattern
@@ -164,9 +166,7 @@ const verifyReleaseChanges = (
   if (!parentSha) throw releaseError(sha, 'A release commit requires a parent with the previous app versions.');
 
   const expectedManifests = new Map(Array.from(versions.values(), (app) => [app.path, app]));
-  const changelogs = new Set(
-    Array.from(expectedManifests.keys(), (path) => path.replace(/package\.json$/, 'CHANGELOG.md'))
-  );
+  const changelogs = new Set(Array.from(expectedManifests.keys(), appChangelogPath));
   const fields = git(
     'diff-tree',
     '--no-commit-id',
@@ -185,14 +185,11 @@ const verifyReleaseChanges = (
     const expected = expectedManifests.get(path);
     if (expected && oldMode === newMode && (oldMode === '100644' || oldMode === '100755')) {
       const { expectedVersion, manifest } = expected;
-      const { version: beforeVersion, ...before } = readManifest(git, `${parentSha}:${path}`);
-      const { version: afterVersion, ...after } = manifest;
-      if (afterVersion !== expectedVersion) {
-        throw releaseError(sha, `${path} must declare version ${expectedVersion}. Found ${afterVersion}.`);
-      }
-      // Package export conditions are evaluated in manifest key order.
-      if (beforeVersion === afterVersion || JSON.stringify(before) !== JSON.stringify(after)) {
-        throw releaseError(sha, `${path} must change only its version field.`);
+      const before = readManifest(git, `${parentSha}:${path}`);
+      try {
+        checkManifestVersionChange(path, before, manifest, expectedVersion);
+      } catch (error) {
+        throw releaseError(sha, error instanceof Error ? error.message : String(error));
       }
       expectedManifests.delete(path);
       continue;

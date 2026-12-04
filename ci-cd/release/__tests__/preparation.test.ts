@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,10 +25,26 @@ const frontend = '@sample/frontend';
 const shared = '@sample/shared';
 const backendManifest = 'apps/queue-runner/package.json';
 const frontendManifest = 'apps/front-office/package.json';
+const backendChangelog = 'apps/queue-runner/CHANGELOG.md';
+const frontendChangelog = 'apps/front-office/CHANGELOG.md';
+const unaffectedManifest = 'apps/scheduler/package.json';
+const sharedManifest = 'packages/shared/package.json';
+const oldChangelog = `# Queue runner
+
+Job status and retry history.
+
+## 1.2.3
+
+### Patch Changes
+
+- fix: record jobs that are waiting
+`;
+const oldReleaseEntry = oldChangelog.slice(oldChangelog.indexOf('## 1.2.3'));
 const configFile = '.changeset/config.json';
 const mainRef = 'refs/heads/main';
 const changesetsPackage = 'node_modules/@changesets/cli';
 const installedChangesets = fileURLToPath(new URL(`../../../${changesetsPackage}`, import.meta.url));
+const installedFormatter = fileURLToPath(new URL('../../../node_modules/vite-plus', import.meta.url));
 let fixture: string;
 let cwd: string;
 let temporaryRoot: string;
@@ -67,23 +84,44 @@ const commit = (message: string) => {
 
 const fixturePlan = async ({
   fixed = [],
-  existingInput
-}: { fixed?: string[][]; existingInput?: { path: string; content: string } } = {}) => {
+  existingInput,
+  versionFixture = false,
+  existingChangelog = oldChangelog
+}: {
+  fixed?: string[][];
+  existingInput?: { path: string; content: string };
+  versionFixture?: boolean;
+  existingChangelog?: string;
+} = {}) => {
   write('package.json', JSON.stringify({ name: 'sample-workspace', private: true }));
   write('pnpm-workspace.yaml', 'packages: [apps/*, packages/*]\n');
   write('.gitignore', 'node_modules/\n');
-  write(configFile, JSON.stringify({ baseBranch: 'main', privatePackages: { version: true, tag: false }, fixed }));
+  write(
+    configFile,
+    JSON.stringify({
+      baseBranch: 'main',
+      changelog: '@changesets/cli/changelog',
+      privatePackages: { version: true, tag: false },
+      fixed
+    })
+  );
   write('.changeset/README.md', 'Release notes live in this directory.\n');
   if (existingInput) write(existingInput.path, existingInput.content);
   manifest(backendManifest, backend, '1.2.3', { [shared]: 'workspace:*' });
   manifest(frontendManifest, frontend, '2.1.4', { [shared]: 'workspace:*' });
-  manifest('packages/shared/package.json', shared, '0.3.0');
+  manifest(sharedManifest, shared, '0.3.0');
+  if (versionFixture) {
+    manifest(unaffectedManifest, '@sample/scheduler', '4.2.0');
+    write(backendChangelog, existingChangelog);
+    write('pnpm-lock.yaml', 'lockfileVersion: 9.0\n');
+    symlinkSync(installedFormatter, join(cwd, 'node_modules/vite-plus'), 'dir');
+  }
   const onboardingSha = commit('build: establish a workspace');
 
   write('packages/shared/src/index.ts', 'correct job status');
   commit('fix: correct job status');
   write('apps/queue-runner/src/worker.ts', 'retry empty jobs');
-  const sourceSha = commit('feat: retry empty jobs');
+  const sourceSha = commit(versionFixture ? 'feat: retry `idle` jobs' : 'feat: retry empty jobs');
   git(cwd, 'tag', 'onboarding', onboardingSha);
   return release.createReleasePlan({ cwd, sourceSha, onboardingSha });
 };
@@ -357,6 +395,7 @@ test('skips preparation when there is no release', async () => {
   const report = vi.fn();
 
   await expect(release.prepareReleaseCheckout({ cwd, plan: emptyPlan }, report)).resolves.toBeNull();
+  await expect(release.versionReleaseCheckout({ cwd, plan: emptyPlan }, report)).resolves.toBeNull();
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(report).not.toHaveBeenCalled();
 });
@@ -371,5 +410,182 @@ test('removes generated changesets when the installed CLI fails', async () => {
     /failed during Changesets status[\s\S]*Command failed:/
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
+  expect(snapshot()).toEqual(before);
+});
+
+test.each([
+  { detached: false, existingChangelog: oldChangelog },
+  { detached: true, existingChangelog: oldReleaseEntry }
+])(
+  'versions only the planned apps and verifies release evidence (detached: $detached)',
+  async ({ detached, existingChangelog }) => {
+    const plan = await fixturePlan({ versionFixture: true, existingChangelog });
+    if (detached) git(cwd, 'switch', '-q', '--detach');
+    const before = snapshot();
+    const lockfile = readFileSync(join(cwd, 'pnpm-lock.yaml'));
+    const unaffected = [unaffectedManifest, sharedManifest].map((path) => readFileSync(join(cwd, path)));
+    write('node_modules/install-marker', 'installed once');
+    const report = vi.fn();
+
+    const result = await release.versionReleaseCheckout({ cwd: join(cwd, 'apps'), plan, sourceRef: mainRef }, report);
+
+    expect(result).toEqual({ preparationDir: realpathSync(cwd), sourceSha: plan.sourceSha });
+    const preamble = existingChangelog.slice(0, existingChangelog.indexOf(oldReleaseEntry));
+    expect(readFileSync(join(cwd, backendChangelog), 'utf8')).toBe(`${preamble}## 1.3.0
+
+### Minor Changes
+
+- fix: correct job status
+
+  feat: retry \`idle\` jobs
+
+${oldReleaseEntry}`);
+    expect(readFileSync(join(cwd, frontendChangelog), 'utf8')).toBe(`# ${frontend}
+
+## 2.1.5
+
+### Patch Changes
+
+- fix: correct job status
+`);
+    expect(JSON.parse(readFileSync(join(cwd, backendManifest), 'utf8')).version).toBe('1.3.0');
+    expect(JSON.parse(readFileSync(join(cwd, frontendManifest), 'utf8')).version).toBe('2.1.5');
+    expect(readFileSync(join(cwd, 'pnpm-lock.yaml'))).toEqual(lockfile);
+    expect([unaffectedManifest, sharedManifest].map((path) => readFileSync(join(cwd, path)))).toEqual(unaffected);
+    expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
+    expect(readdirSync(temporaryRoot)).toEqual([]);
+    expect(snapshot()).toEqual({
+      ...before,
+      manifest: readFileSync(join(cwd, backendManifest)),
+      status: `M ${frontendManifest}\n M ${backendChangelog}\n M ${backendManifest}\n?? ${frontendChangelog}`
+    });
+    expect(report.mock.calls).toEqual([
+      ['Starting', 'release checkout'],
+      ['Completed', 'release checkout'],
+      ['Starting', 'Changesets status'],
+      ['Completed', 'Changesets status', [backend, frontend]],
+      ['Starting', 'Changesets version', [backend, frontend]],
+      ['Completed', 'Changesets version', [backend, frontend]],
+      ['Starting', 'changelog formatting', [backend, frontend]],
+      ['Completed', 'changelog formatting', [backend, frontend]],
+      ['Starting', 'candidate verification', [backend, frontend]],
+      ['Completed', 'candidate verification', [backend, frontend]]
+    ]);
+
+    const candidate = commit(plan.releaseCommitMessage!);
+    for (const tag of plan.gitTags) {
+      git(cwd, 'tag', '-a', tag, '-m', `Image: registry.example.test/sample/app@sha256:${'a'.repeat(64)}`);
+    }
+    const next = await release.createReleasePlan({
+      cwd,
+      sourceSha: candidate,
+      onboardingSha: plan.apps[0].baselineSha
+    });
+    expect(next.status).toBe('no-release');
+    expect(next.apps.map(({ currentVersion }) => currentVersion)).toEqual(['1.3.0', '2.1.5', '4.2.0']);
+  }
+);
+
+test.each([
+  {
+    name: 'cross-app release notes',
+    change: () =>
+      write(frontendChangelog, readFileSync(join(cwd, frontendChangelog), 'utf8') + '\n- feat: retry `idle` jobs\n'),
+    error: /apps\/front-office\/CHANGELOG\.md/
+  },
+  {
+    name: 'missing changelog history',
+    change: () =>
+      write(
+        backendChangelog,
+        readFileSync(join(cwd, backendChangelog), 'utf8').replace('- fix: record jobs that are waiting\n', '')
+      ),
+    error: /apps\/queue-runner\/CHANGELOG\.md/
+  },
+  {
+    name: 'a wrong planned version',
+    change: () => manifest(backendManifest, backend, '9.0.0', { [shared]: 'workspace:*' }),
+    error: /apps\/queue-runner\/package\.json must declare version 1\.3\.0/
+  },
+  {
+    name: 'a change to another manifest field',
+    change: () => manifest(backendManifest, backend, '1.3.0'),
+    error: /apps\/queue-runner\/package\.json must change only its version field/
+  },
+  {
+    name: 'an unrelated manifest edit marked assume-unchanged',
+    setup: () => git(cwd, 'update-index', '--assume-unchanged', sharedManifest),
+    change: () => manifest(sharedManifest, shared, '0.3.1'),
+    error: /packages\/shared\/package\.json/
+  },
+  {
+    name: 'a lockfile change hidden by Git line-ending normalization',
+    setup: () => git(cwd, 'config', 'core.autocrlf', 'true'),
+    change: () => write('pnpm-lock.yaml', 'lockfileVersion: 9.0\r\n'),
+    error: /pnpm-lock\.yaml/
+  },
+  {
+    name: 'an untracked stray file',
+    change: () => write('stray\nfile.txt', 'unexpected output'),
+    error: /stray\\nfile\.txt/
+  },
+  {
+    name: 'a changelog file-mode change',
+    change: () => chmodSync(join(cwd, frontendChangelog), 0o755),
+    error: /apps\/front-office\/CHANGELOG\.md/
+  },
+  {
+    name: 'an unconsumed changeset',
+    change: () => write('.changeset/release-%40sample%2Fbackend.md', 'unconsumed changeset'),
+    error: /\.changeset\/release-%40sample%2Fbackend\.md/
+  }
+])('rejects $name during candidate verification', async ({ setup, change, error }) => {
+  const plan = await fixturePlan({ versionFixture: true });
+  write('node_modules/install-marker', 'installed once');
+  setup?.();
+  const before = snapshot();
+
+  await expect(
+    release.versionReleaseCheckout({ cwd, plan }, (state, stage) => {
+      if (state === 'Starting' && stage === 'candidate verification') change();
+    })
+  ).rejects.toThrow(error);
+
+  const after = snapshot();
+  expect(after.refs).toBe(before.refs);
+  expect(after.head).toEqual(before.head);
+  expect(after.index).toEqual(before.index);
+  expect(after.inputs).toEqual(before.inputs);
+  expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
+  expect(readdirSync(temporaryRoot)).toEqual([]);
+});
+
+test('leaves an existing ignored changelog symlink and its target intact', async () => {
+  const plan = await fixturePlan({ versionFixture: true });
+  write('.gitignore', `node_modules/\n/${frontendChangelog}\n`);
+  const sourceSha = commit('build: ignore a local changelog');
+  write('../other-notes.md', 'Preserve existing notes\n');
+  symlinkSync(join(fixture, 'other-notes.md'), join(cwd, frontendChangelog));
+  const before = snapshot();
+
+  await expect(release.versionReleaseCheckout({ cwd, plan: { ...plan, sourceSha } })).rejects.toThrow(
+    `${frontendChangelog} must be absent.`
+  );
+
+  expect(snapshot()).toEqual(before);
+  expect(readFileSync(join(cwd, frontendChangelog), 'utf8')).toBe('Preserve existing notes\n');
+});
+
+test('rejects automatic Changesets commits before versioning', async () => {
+  const plan = await fixturePlan({ versionFixture: true });
+  const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
+  write(configFile, JSON.stringify({ ...config, commit: true }));
+  const sourceSha = commit('build: enable Changesets commits');
+  const before = snapshot();
+
+  await expect(release.versionReleaseCheckout({ cwd, plan: { ...plan, sourceSha } })).rejects.toThrow(
+    'Set commit to false in .changeset/config.json before versioning.'
+  );
+
   expect(snapshot()).toEqual(before);
 });

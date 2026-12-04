@@ -12,8 +12,7 @@ export const packageNamePattern = '(?:@[a-z0-9._-]+/)?[a-z0-9_-][a-z0-9._-]*';
 const version = new RegExp(`^${versionPattern}$`);
 const packageName = new RegExp(`^${packageNamePattern}$`);
 
-export const readManifest = (git: Git, location: string, object = location): AppManifest => {
-  const content = git('cat-file', 'blob', object);
+export const parseManifest = (content: string, location: string): AppManifest => {
   let manifest: unknown;
   try {
     manifest = JSON.parse(content);
@@ -41,6 +40,26 @@ export const readManifest = (git: Git, location: string, object = location): App
   }
   return manifest as AppManifest;
 };
+
+export const readManifest = (git: Git, location: string, object = location) =>
+  parseManifest(git('cat-file', 'blob', object), location);
+
+export const checkManifestVersionChange = (
+  path: string,
+  { version: beforeVersion, ...before }: AppManifest,
+  { version: afterVersion, ...after }: AppManifest,
+  expectedVersion: string
+) => {
+  if (afterVersion !== expectedVersion) {
+    throw new Error(`${path} must declare version ${expectedVersion}. Found ${afterVersion}.`);
+  }
+  // Package export conditions are evaluated in manifest key order.
+  if (beforeVersion === afterVersion || JSON.stringify(before) !== JSON.stringify(after)) {
+    throw new Error(`${path} must change only its version field.`);
+  }
+};
+
+export const appChangelogPath = (manifestPath: string) => manifestPath.replace(/package\.json$/, 'CHANGELOG.md');
 
 export const createManifestReader = (git: Git) => {
   const manifestsByObject = new Map<string, AppManifest>();

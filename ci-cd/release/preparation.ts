@@ -1,17 +1,27 @@
-import { realpathSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
+import { checkChangelogFile } from './candidateChangelogs.ts';
+import { checkCandidateTree, readCandidateApps } from './candidateTree.ts';
 import { checkChangesetDirectory, checkChangesetsStatus } from './changesetStatus.ts';
 import { writeReleaseChangesets } from './changesets.ts';
 import { gitIn, requireSha } from './history.ts';
 import type { ReleasePlan } from './plan.ts';
+import { requireReleaseTool, runReleaseTool } from './releaseTools.ts';
 
-type Stage = 'release checkout' | 'Changesets status';
+type Stage =
+  | 'release checkout'
+  | 'Changesets status'
+  | 'Changesets version'
+  | 'changelog formatting'
+  | 'candidate verification';
 type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
+type Options = { cwd: string; plan: ReleasePlan; sourceRef?: string };
 
 const mainRef = 'refs/heads/main';
 
-const checkReleaseCheckout = (git: ReturnType<typeof gitIn>, sourceSha: string, sourceRef?: string) => {
+const checkReleaseSource = (git: ReturnType<typeof gitIn>, sourceSha: string, sourceRef?: string) => {
   requireSha('source', sourceSha);
   const head = git('rev-parse', '--verify', 'HEAD^{commit}').trim();
   if (head !== sourceSha) throw new Error(`Checkout HEAD ${head} does not match planned source ${sourceSha}.`);
@@ -34,44 +44,83 @@ const checkReleaseCheckout = (git: ReturnType<typeof gitIn>, sourceSha: string, 
   ) {
     throw new Error('Changesets status requires an unambiguous local main branch.');
   }
-
-  const dirty = git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none').trimEnd();
-  if (dirty) throw new Error(`Release preparation requires a clean checkout.\n${dirty}`);
 };
 
-// Successful preparation leaves the verified Changesets input in the existing checkout.
-export const prepareReleaseCheckout = async (
-  { cwd, plan, sourceRef }: { cwd: string; plan: ReleasePlan; sourceRef?: string },
-  report?: ReportProgress
-) => {
+const checkVersionConfig = (cwd: string) => {
+  const config: { commit?: unknown } = JSON.parse(readFileSync(join(cwd, '.changeset/config.json'), 'utf8'));
+  if (config.commit !== undefined && config.commit !== false) {
+    throw new Error('Set commit to false in .changeset/config.json before versioning.');
+  }
+};
+
+const readLockfile = (cwd: string) => {
+  const path = join(cwd, 'pnpm-lock.yaml');
+  return existsSync(path) ? readFileSync(path) : undefined;
+};
+
+const prepareCheckout = async ({ cwd, plan, sourceRef }: Options, version: boolean, report?: ReportProgress) => {
   if (plan.status === 'no-release') return null;
 
   const { sourceSha } = plan;
   const apps = plan.apps.filter((app) => app.bump !== null);
+  const packageNames = apps.map(({ packageName }) => packageName);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
   const generatedPaths: string[] = [];
   let stage: Stage = 'release checkout';
+  let versioningStarted = false;
   try {
     report?.('Starting', stage);
-    const git = gitIn(cwd, env);
-    const preparationDir = realpathSync(git('rev-parse', '--show-toplevel').replace(/\n$/, ''));
-    checkReleaseCheckout(git, sourceSha, sourceRef);
+    const preparationDir = realpathSync(gitIn(cwd, env)('rev-parse', '--show-toplevel').replace(/\n$/, ''));
+    const git = gitIn(preparationDir, env);
+    checkReleaseSource(git, sourceSha, sourceRef);
+    const dirty = git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none').trimEnd();
+    if (dirty) throw new Error(`Release preparation requires a clean checkout.\n${dirty}`);
     report?.('Completed', stage);
 
     stage = 'Changesets status';
     report?.('Starting', stage);
     checkChangesetDirectory(join(preparationDir, '.changeset'), apps);
     writeReleaseChangesets({ plan, preparationDir, onCreate: (path) => generatedPaths.push(path) });
+    if (generatedPaths.length !== apps.length) {
+      throw new Error('Generated Changesets inputs appeared concurrently in the release checkout.');
+    }
     await checkChangesetsStatus(preparationDir, env, apps);
-    report?.(
-      'Completed',
-      stage,
-      apps.map(({ packageName }) => packageName)
-    );
+    report?.('Completed', stage, packageNames);
+    if (version) {
+      stage = 'Changesets version';
+      report?.('Starting', stage, packageNames);
+      checkReleaseSource(git, sourceSha, sourceRef);
+      checkVersionConfig(preparationDir);
+      requireReleaseTool(preparationDir, 'Vite+ formatter');
+      const candidateApps = readCandidateApps(preparationDir, git, sourceSha, apps);
+      const changelogs = candidateApps.map(({ changelogPath }) => changelogPath);
+      const lockfile = readLockfile(preparationDir);
+      versioningStarted = true;
+      await runReleaseTool(preparationDir, env, 'Changesets CLI', ['version']);
+      report?.('Completed', stage, packageNames);
+
+      stage = 'changelog formatting';
+      report?.('Starting', stage, packageNames);
+      for (const path of changelogs) checkChangelogFile(preparationDir, path, true);
+      await runReleaseTool(preparationDir, env, 'Vite+ formatter', ['fmt', '--write', '--', ...changelogs]);
+      report?.('Completed', stage, packageNames);
+
+      stage = 'candidate verification';
+      report?.('Starting', stage, packageNames);
+      checkReleaseSource(git, sourceSha, sourceRef);
+      if (!isDeepStrictEqual(lockfile, readLockfile(preparationDir))) {
+        throw new Error('pnpm-lock.yaml must remain byte-for-byte unchanged.');
+      }
+      await checkCandidateTree(preparationDir, env, sourceSha, candidateApps, generatedPaths);
+      report?.('Completed', stage, packageNames);
+    }
     return { preparationDir, sourceSha };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const detail = `Release preparation failed during ${stage} for ${JSON.stringify(sourceSha)}. ${message}`;
+    const recovery = versioningStarted
+      ? '\nInspect the checkout for partial versioning output before retrying from a clean source.'
+      : '';
+    const detail = `Release preparation failed during ${stage} for ${JSON.stringify(sourceSha)}. ${message}${recovery}`;
     const cleanupErrors: unknown[] = [];
     for (const path of generatedPaths) {
       try {
@@ -86,3 +135,10 @@ export const prepareReleaseCheckout = async (
     throw new Error(detail, { cause: error });
   }
 };
+
+// Successful preparation leaves the verified Changesets input in the existing checkout.
+export const prepareReleaseCheckout = (options: Options, report?: ReportProgress) =>
+  prepareCheckout(options, false, report);
+
+export const versionReleaseCheckout = (options: Options, report?: ReportProgress) =>
+  prepareCheckout(options, true, report);

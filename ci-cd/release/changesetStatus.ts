@@ -1,48 +1,17 @@
-import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isDeepStrictEqual, promisify } from 'node:util';
+import { isDeepStrictEqual } from 'node:util';
 
 import { releaseChangesetId } from './changesets.ts';
+import { runReleaseTool } from './releaseTools.ts';
 import type { AppVersionPlan } from './versions.ts';
 
-const exec = promisify(execFile);
-
 export const checkChangesetsStatus = async (cwd: string, env: NodeJS.ProcessEnv, apps: readonly AppVersionPlan[]) => {
-  const cli = join(cwd, 'node_modules', '@changesets', 'cli', 'bin.js');
-  if (!existsSync(cli)) {
-    throw new Error(
-      'The Changesets CLI is unavailable in the release workspace. Complete dependency installation before release.'
-    );
-  }
-
   const outputDir = mkdtempSync(join(tmpdir(), 'goto-changesets-status-'));
   const outputPath = join(outputDir, 'status.json');
-  const args = [cli, 'status', '--output', outputPath];
   try {
-    await exec(process.execPath, args, {
-      cwd,
-      env: {
-        ...env,
-        NODE_DISABLE_COMPILE_CACHE: '1',
-        GIT_NO_LAZY_FETCH: '1',
-        GIT_OPTIONAL_LOCKS: '0',
-        // Changesets invokes git diff, which refreshes cached file metadata by default.
-        GIT_CONFIG_COUNT: '1',
-        GIT_CONFIG_KEY_0: 'diff.autoRefreshIndex',
-        GIT_CONFIG_VALUE_0: 'false'
-      },
-      maxBuffer: 64 * 1024 * 1024
-    }).catch((error: unknown) => {
-      const output =
-        error instanceof Error && 'stdout' in error && 'stderr' in error
-          ? [error.stdout, error.stderr].filter(Boolean).join('\n').trim()
-          : '';
-      throw new Error(`Command failed: ${[process.execPath, ...args].join(' ')}.\n${output || String(error)}`, {
-        cause: error
-      });
-    });
+    await runReleaseTool(cwd, env, 'Changesets CLI', ['status', '--output', outputPath]);
     verifyChangesetsStatus(outputPath, apps);
   } finally {
     rmSync(outputPath, { force: true });
