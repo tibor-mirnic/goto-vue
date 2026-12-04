@@ -201,6 +201,9 @@ catalogs:
     '@storybook/vue3-vite':
       specifier: 10.6.9
       version: 10.6.9
+    '@types/js-yaml':
+      specifier: 4.0.9
+      version: 4.0.9
     '@types/node':
       specifier: ^26.6.5
       version: 26.6.6
@@ -219,6 +222,9 @@ catalogs:
     hono:
       specifier: ^4.13.16
       version: 4.13.22
+    js-yaml:
+      specifier: 4.3.2
+      version: 4.3.2
     msw:
       specifier: 3.0.8
       version: 3.0.8
@@ -269,6 +275,9 @@ importers:
       '@storybook/vue3-vite':
         specifier: 'catalog:'
         version: 10.6.9(@voidzero-dev/vite-plus-core@8.3.8000(@types/node@26.6.6)(@vue/language-core@3.3.14)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.4)(typescript@7.0.2)(vue-tsc@3.3.14(typescript@7.0.2)))(storybook@10.6.9(@types/react@19.3.1)(react@19.3.1)(vite-plus@1.7.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(@vue/language-core@3.3.14)(esbuild@0.28.2)(jiti@2.7.0)(msw@3.0.8(@types/node@26.6.6)(@voidzero-dev/vite-plus-core@8.3.8000(@types/node@26.6.6)(@vue/language-core@3.3.14)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.4)(typescript@7.0.2)(vue-tsc@3.3.14(typescript@7.0.2)))(supports-color@10.2.2)(typescript@7.0.2))(playwright@1.65.1)(sass@1.108.2)(terser@5.51.4)(typescript@7.0.2)(vue-tsc@3.3.14(typescript@7.0.2))))(typescript@7.0.2)(vue@3.5.46(typescript@7.0.2))
+      '@types/js-yaml':
+        specifier: 'catalog:'
+        version: 4.0.9
       '@typescript/typescript6':
         specifier: 'catalog:'
         version: 6.0.2
@@ -278,6 +287,9 @@ importers:
       '@vitest/coverage-v8':
         specifier: 'catalog:'
         version: 5.1.0(@vitest/browser@5.1.0)(vitest@5.1.0)
+      js-yaml:
+        specifier: 'catalog:'
+        version: 4.3.2
       storybook:
         specifier: 'catalog:'
         version: 10.6.9(@types/react@19.3.1)(react@19.3.1)(vite-plus@1.7.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(@vue/language-core@3.3.14)(esbuild@0.28.2)(jiti@2.7.0)(msw@3.0.8(@types/node@26.6.6)(@voidzero-dev/vite-plus-core@8.3.8000(@types/node@26.6.6)(@vue/language-core@3.3.14)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.4)(typescript@7.0.2)(vue-tsc@3.3.14(typescript@7.0.2)))(supports-color@10.2.2)(typescript@7.0.2))(playwright@1.65.1)(sass@1.108.2)(terser@5.51.4)(typescript@7.0.2)(vue-tsc@3.3.14(typescript@7.0.2)))
@@ -2290,6 +2302,9 @@ packages:
 
   '@types/estree@1.0.10':
     resolution: {integrity: sha512-lTyOMnOcmRBzdCv6/4zUZCrEhV0xrqQiUZBZtVcbmLHBXKLnN8q89v/wKRF/Q0HbwVsqbIG3o5HDoFl9sduM+g==}
+
+  '@types/js-yaml@4.0.9':
+    resolution: {integrity: sha512-k4MGaQl5TGo/iipqb2UDG2UwjXziSWkh0uysQelTlJpX1qGlpUZYm8PnO4DxG1qBomtJUdYJ6qR6xdIah10JLg==}
 
   '@types/mdx@2.0.14':
     resolution: {integrity: sha512-T48PeuJtvLosNTPVhfnIp3i/n3a4g4Bad7YCq5k64D4u7NwDrAotikQ+5+sjtUvBmxCMlbo3dVL+C2dP0rWHzg==}
@@ -6824,6 +6839,8 @@ snapshots:
   '@types/deep-eql@4.0.2': {}
 
   '@types/estree@1.0.10': {}
+
+  '@types/js-yaml@4.0.9': {}
 
   '@types/mdx@2.0.14': {}
 

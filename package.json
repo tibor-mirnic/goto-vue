@@ -27,9 +27,11 @@
     "@commitlint/config-angular": "catalog:",
     "@storybook/addon-docs": "catalog:",
     "@storybook/vue3-vite": "catalog:",
+    "@types/js-yaml": "catalog:",
     "@typescript/typescript6": "catalog:",
     "@vitejs/plugin-vue": "catalog:",
     "@vitest/coverage-v8": "catalog:",
+    "js-yaml": "catalog:",
     "storybook": "catalog:",
     "vite-plus": "catalog:",
     "vue-tsc": "catalog:"

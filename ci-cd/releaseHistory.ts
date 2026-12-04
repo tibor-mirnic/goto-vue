@@ -23,13 +23,13 @@ type ReleaseHistoryOptions = {
   onboardingSha?: string;
 };
 
-type ReleaseHistory = {
+export type ReleaseHistory = {
   sourceSha: string;
   apps: Record<string, AppHistory>;
 };
 
 const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-const gitIn =
+export const gitIn =
   (cwd: string): Git =>
   (...args: string[]) => {
     try {
