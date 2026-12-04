@@ -49,13 +49,25 @@ const readWorktreeChanges = (cwd: string, env: NodeJS.ProcessEnv, baseline: stri
   try {
     // A fresh index checks the full working tree without refreshing the caller's index or
     // inheriting assume-unchanged or skip-worktree flags.
-    const git = gitIn(cwd, { ...env, GIT_INDEX_FILE: join(directory, 'index') });
+    const gitWithIndex = gitIn(cwd, { ...env, GIT_INDEX_FILE: join(directory, 'index') });
+    const git = (...args: string[]) =>
+      gitWithIndex(
+        '-c',
+        'core.splitIndex=false',
+        '-c',
+        'core.sparseCheckout=false',
+        '-c',
+        'index.sparse=false',
+        '-c',
+        'core.ignoreStat=false',
+        '-c',
+        'core.fsmonitor=false',
+        ...args
+      );
     git('read-tree', baseline);
     const fields = git(
       '-c',
       'core.filemode=true',
-      '-c',
-      'core.fsmonitor=false',
       'diff',
       '--raw',
       '--no-renames',
