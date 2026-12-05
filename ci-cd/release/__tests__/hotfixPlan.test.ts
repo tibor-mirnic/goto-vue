@@ -71,8 +71,250 @@ const sourceOn = (ref: string, baseSha: string) => {
 
 const binding = { packageName, targetVersion, branchRef };
 
-const planFrom = (sourceSha: string, baseTag = canonicalTag, selectedRef = branchRef, activeBranches = [binding]) =>
-  createHotfixReleasePlan({ cwd, selection: { baseTag, branchRef: selectedRef, sourceSha }, activeBranches });
+const planFrom = (
+  sourceSha: string,
+  baseTag = canonicalTag,
+  selectedRef = branchRef,
+  activeBranches = [binding],
+  savedAttempt?: Parameters<typeof createHotfixReleasePlan>[0]['savedAttempt']
+) =>
+  createHotfixReleasePlan({
+    cwd,
+    selection: { baseTag, branchRef: selectedRef, sourceSha },
+    activeBranches,
+    savedAttempt
+  });
+
+const startHotfix = () => {
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  return sourceOn(branchRef, baseSha);
+};
+
+const hotfixVersion = (counter: number) => `${targetVersion}-hotfix.${counter}`;
+
+const hotfixCandidate = (version: string) => {
+  manifest(manifestPath, packageName, version);
+  return commit(`chore: release 1 app\n\n${packageName}:v${version}`);
+};
+
+const fix = (description: string) => {
+  write('apps/frontend/index.ts', `// ${description}\n`);
+  return commit(`fix: ${description}`);
+};
+
+test('allocates the first version and advances after verified publication', () => {
+  const sourceSha = startHotfix();
+  const firstVersion = hotfixVersion(1);
+  const gitTag = `${packageName}-${firstVersion}`;
+  expect(planFrom(sourceSha)).toMatchObject({ status: 'release', version: firstVersion, gitTag, candidateSha: null });
+
+  const candidateSha = hotfixCandidate(firstVersion);
+  annotate(gitTag, candidateSha);
+  expect(planFrom(candidateSha)).toMatchObject({ status: 'no-release', version: null });
+  expect(planFrom(fix('support empty responses'))).toMatchObject({ status: 'release', version: hotfixVersion(2) });
+});
+
+test('keeps the same saved candidate and version before and after publication and a branch advance', () => {
+  const sourceSha = startHotfix();
+  const plan = planFrom(sourceSha);
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  const savedAttempt = { ...plan, version, candidateSha };
+  const retry = () => planFrom(sourceSha, canonicalTag, branchRef, [binding], savedAttempt);
+  git('update-ref', branchRef, sourceSha, candidateSha);
+  expect(retry()).toMatchObject({ status: 'release', version, candidateSha });
+
+  git('update-ref', branchRef, candidateSha, sourceSha);
+  annotate(`${packageName}-${version}`, candidateSha);
+  expect(retry()).toMatchObject({ status: 'release', version, candidateSha });
+
+  fix('handle missing labels');
+  expect(retry()).toMatchObject({ status: 'release', version, candidateSha });
+});
+
+test('requires unreleased image impact for the selected app before assigning a version', () => {
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  write('apps/worker/index.ts', '// Alter the unrelated worker\n');
+  write('apps/frontend/README.md', 'Frontend documentation\n');
+  const unrelatedSha = commit('fix: update worker and documentation');
+
+  expect(planFrom(unrelatedSha)).toMatchObject({ status: 'no-release', version: null });
+  expect(planFrom(fix('update frontend rendering'))).toMatchObject({ status: 'release', version: hotfixVersion(1) });
+});
+
+test('checks that every published hotfix follows a source change affecting the selected app', () => {
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  write('apps/frontend/README.md', 'Frontend documentation\n');
+  commit('docs: describe frontend');
+  const version = hotfixVersion(1);
+  annotate(`${packageName}-${version}`, hotfixCandidate(version));
+  const sourceSha = fix('handle empty results');
+
+  expect(() => planFrom(sourceSha)).toThrow('requires unreleased image impact for the selected app');
+});
+
+test('rejects an untagged hotfix commit even when later changes restore the expected manifest version', () => {
+  startHotfix();
+  const candidateSha = hotfixCandidate(hotfixVersion(1));
+  manifest(manifestPath, packageName, baseVersion);
+  const sourceSha = commit('fix: restore the previous manifest version');
+
+  expect(() => planFrom(sourceSha)).toThrow(`Hotfix release commit ${candidateSha} has no verified tag`);
+});
+
+test('allocates the tenth hotfix from nine verified publications in history order', () => {
+  startHotfix();
+  for (let counter = 1; counter <= 9; counter++) {
+    if (counter > 1) fix(`handle example ${counter}`);
+    const version = hotfixVersion(counter);
+    annotate(`${packageName}-${version}`, hotfixCandidate(version));
+  }
+
+  expect(planFrom(fix('handle another case'))).toMatchObject({
+    status: 'release',
+    version: hotfixVersion(10),
+    gitTag: `${packageName}-${hotfixVersion(10)}`
+  });
+});
+
+test('scopes allocation to tags for the selected app and target', () => {
+  const sourceSha = startHotfix();
+  git('tag', `${otherApp}-${hotfixVersion(1)}`, initialSha);
+  git('tag', `${packageName}-1.4.4-hotfix.1`, initialSha);
+  git('tag', `${packageName}-${hotfixVersion(1)}-2.0.0`, initialSha);
+  git('tag', `${packageName}-${hotfixVersion(1)}-2.0.1-hotfix.1`, initialSha);
+
+  expect(planFrom(sourceSha)).toMatchObject({ status: 'release', version: hotfixVersion(1) });
+});
+
+test('scopes impact to an unscoped app with a name inherited by plain objects', () => {
+  const name = 'constructor';
+  manifest(manifestPath, name, '1.4.1');
+  commit('chore: rename frontend package');
+  manifest(manifestPath, name, baseVersion);
+  const baseSha = commit(`chore: release 1 app\n\n${name}:v${baseVersion}`);
+  const tag = `${name}-${baseVersion}`;
+  annotate(tag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  write('apps/frontend/README.md', 'Frontend documentation\n');
+  const sourceSha = commit('docs: describe frontend');
+  const branches = [{ ...binding, packageName: name }];
+
+  expect(planFrom(sourceSha, tag, branchRef, branches)).toMatchObject({ status: 'no-release' });
+  expect(planFrom(fix('handle empty results'), tag, branchRef, branches)).toMatchObject({
+    status: 'release',
+    version: hotfixVersion(1)
+  });
+});
+
+test.each(['0', '01', '1.2', '9007199254740992', 'x'])('rejects a related hotfix tag with counter %s', (counter) => {
+  const sourceSha = startHotfix();
+  const tag = `${packageName}-${targetVersion}-hotfix.${counter}`;
+  annotate(tag, sourceSha);
+
+  expect(() => planFrom(sourceSha)).toThrow(`Invalid hotfix tag ${tag}`);
+});
+
+test('rejects a legacy-style alias in the hotfix tag namespace', () => {
+  const sourceSha = startHotfix();
+  const tag = `${packageName}-v${hotfixVersion(1)}`;
+  annotate(tag, sourceSha);
+
+  expect(() => planFrom(sourceSha)).toThrow(`Invalid hotfix tag ${tag}`);
+});
+
+test.each([false, true])('rejects a divergent hotfix tag, including if merged as a second parent: %s', (merged) => {
+  const sourceSha = startHotfix();
+  sourceOn(competingRef, sourceSha);
+  const version = hotfixVersion(1);
+  const tag = `${packageName}-${version}`;
+  annotate(tag, hotfixCandidate(version));
+  git('switch', '-q', branchRef.slice('refs/heads/'.length));
+  if (merged) git('merge', '--no-ff', '-m', 'merge: integrate other branch', competingRef);
+
+  expect(() => planFrom(git('rev-parse', 'HEAD'))).toThrow(
+    `Hotfix tag ${tag} must be on the selected first-parent history`
+  );
+});
+
+test('requires the published counter to follow the previous verified release', () => {
+  startHotfix();
+  const first = hotfixVersion(1);
+  annotate(`${packageName}-${first}`, hotfixCandidate(first));
+  fix('handle serial requests');
+  const third = hotfixVersion(3);
+  const thirdCandidate = hotfixCandidate(third);
+  annotate(`${packageName}-${third}`, thirdCandidate);
+
+  expect(() => planFrom(thirdCandidate)).toThrow(`Expected ${packageName}-${hotfixVersion(2)}`);
+});
+
+test('requires complete evidence for each published candidate', () => {
+  startHotfix();
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  const tag = `${packageName}-${version}`;
+  git('tag', tag, candidateSha);
+  expect(() => planFrom(candidateSha)).toThrow('must be annotated and point directly');
+
+  git('tag', '-d', tag);
+  annotate(tag, candidateSha, 'Missing image identifier');
+  expect(() => planFrom(candidateSha)).toThrow('must contain one Image:');
+
+  git('tag', '-d', tag);
+  annotate(tag, candidateSha, image.replace('registry.example.test', 'registry.example.test:65536'));
+  expect(() => planFrom(candidateSha)).toThrow('must contain one Image:');
+});
+
+test('rejects a hotfix release whose candidate includes a source edit', () => {
+  startHotfix();
+  write('apps/frontend/index.ts', '// Code mixed into the release\n');
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  annotate(`${packageName}-${version}`, candidateSha);
+
+  expect(() => planFrom(candidateSha)).toThrow('Unexpected change to "apps/frontend/index.ts"');
+});
+
+test('rejects a stale saved attempt and refuses to reuse the version after a competing publication', () => {
+  const sourceSha = startHotfix();
+  const plan = planFrom(sourceSha);
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  const savedAttempt = { ...plan, version, candidateSha };
+  const retry = () => planFrom(sourceSha, canonicalTag, branchRef, [binding], savedAttempt);
+
+  git('update-ref', branchRef, sourceSha, candidateSha);
+  git('restore', '--source', sourceSha, '--staged', '--worktree', '--', manifestPath);
+  fix('handle competing results');
+  expect(retry).toThrow('Saved hotfix attempt is stale');
+
+  annotate(`${packageName}-${version}`, hotfixCandidate(version));
+  expect(retry).toThrow(`Published hotfix ${version} conflicts with the saved source or candidate`);
+});
+
+test('requires the saved attempt identity and exact candidate from the selected source', () => {
+  const sourceSha = startHotfix();
+  const plan = planFrom(sourceSha);
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  git('update-ref', branchRef, sourceSha, candidateSha);
+  const savedAttempt = { ...plan, version, candidateSha };
+  const retry = (attempt: typeof savedAttempt) => planFrom(sourceSha, canonicalTag, branchRef, [binding], attempt);
+
+  expect(() => retry({ ...savedAttempt, branchRef: competingRef })).toThrow('must match the verified app, base');
+  expect(() => retry({ ...savedAttempt, baseTagSha: sourceSha })).toThrow('must match the verified app, base');
+  expect(() => retry({ ...savedAttempt, sourceSha: initialSha })).toThrow('must match the verified app, base');
+  expect(() => retry({ ...savedAttempt, version: hotfixVersion(2) })).toThrow(
+    'conflicts with the verified next version'
+  );
+  expect(() => retry({ ...savedAttempt, candidateSha: sourceSha })).toThrow('must have');
+});
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'hotfix-plan-'));
@@ -112,7 +354,11 @@ test.each([canonicalTag, legacyTag])('plans one app from the published stable ta
     baseVersion,
     branchRef,
     sourceSha,
-    targetVersion
+    targetVersion,
+    status: 'release',
+    version: hotfixVersion(1),
+    gitTag: `${packageName}-${hotfixVersion(1)}`,
+    candidateSha: null
   });
   expect(git('show-ref')).toBe(refs);
   expect(git('symbolic-ref', 'HEAD')).toBe('refs/heads/main');
@@ -123,7 +369,16 @@ test('verifies a newly cut branch at the base before fixes are added', () => {
   annotate(canonicalTag, baseSha);
   git('update-ref', branchRef, baseSha);
 
-  expect(planFrom(baseSha)).toMatchObject({ baseSha, sourceSha: baseSha, branchRef, targetVersion });
+  expect(planFrom(baseSha)).toMatchObject({
+    baseSha,
+    sourceSha: baseSha,
+    branchRef,
+    targetVersion,
+    status: 'no-release',
+    version: null,
+    gitTag: null,
+    candidateSha: null
+  });
 });
 
 test('requires the exact selected tag even when the other spelling exists', () => {

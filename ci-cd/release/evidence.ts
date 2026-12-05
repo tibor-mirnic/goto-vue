@@ -37,6 +37,17 @@ export const hasReleaseCommitTitle = ({ message, subject }: HistoryCommit) => {
   return entries.length > 0 && entries.every((entry) => releaseEntry.test(entry));
 };
 
+export const hasHotfixReleaseClaim = (
+  { message, subject }: HistoryCommit,
+  packageName: string,
+  targetVersion: string
+) => {
+  const [title, ...body] = message.split('\n');
+  const entries = countedReleaseTitle.test(title) ? body : inlineReleaseEntries(subject);
+  const prefix = `${packageName}:v${targetVersion}-hotfix`;
+  return entries.some((entry) => entry === prefix || entry.startsWith(`${prefix}.`));
+};
+
 const imageAnnotation = /^Image: ([^@\s]+)@(sha256:[0-9a-f]{64})$/;
 const historicalImageRepository = /^[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+$/;
 
@@ -66,7 +77,7 @@ type ReleaseTag = {
   objectSha: string;
 };
 
-const readReleaseTags = (git: Git) => {
+export const readReleaseTags = (git: Git) => {
   const refs = git(
     'for-each-ref',
     '--format=%(refname:lstrip=2)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)%00%(symref)',
@@ -103,6 +114,28 @@ const releaseTagsByCommit = (git: Git, refs: ReturnType<typeof readReleaseTags>,
 };
 
 const releaseError = (sha: string, detail: string) => new Error(`Incomplete release evidence at ${sha}. ${detail}`);
+
+export const verifyReleaseTag = (
+  git: Git,
+  sha: string,
+  tag: ReleaseTag,
+  { allowHistoricalImageRepository = false } = {}
+) => {
+  const directCommitError = () =>
+    releaseError(sha, `Tag ${tag.name} must be annotated and point directly to this commit.`);
+  if (!tag.annotated) throw directCommitError();
+
+  const [headers, ...paragraphs] = git('cat-file', 'tag', tag.objectSha).split('\n\n');
+  const [object, type, name] = headers.split('\n', 3);
+  if (object !== `object ${sha}` || type !== 'type commit') throw directCommitError();
+  if (name !== `tag ${tag.name}`) {
+    throw releaseError(sha, `Tag ${tag.name} must match its annotated tag object's name.`);
+  }
+  const image = parseReleaseTagAnnotation(paragraphs.join('\n\n'));
+  if (!image || (!allowHistoricalImageRepository && !isImageRepository(image.repository))) {
+    throw releaseError(sha, `Tag ${tag.name} must contain one Image: registry/repository@sha256:<digest> annotation.`);
+  }
+};
 
 const tagMatchesApp = ({ name }: ReleaseTag, manifests: AppManifests) => {
   const match = releaseTag.exec(name);
@@ -171,24 +204,7 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
     if (!match || versions.get(match[1])?.expectedVersion !== match[2] || !missingTags.delete(match[1])) {
       throw releaseError(commit.sha, `Unexpected release tag ${tag.name} for title ${JSON.stringify(subject)}.`);
     }
-    if (!tag.annotated) {
-      throw releaseError(commit.sha, `Tag ${tag.name} must be annotated and point directly to this commit.`);
-    }
-    const tagObject = git('cat-file', 'tag', tag.objectSha);
-    const [headers, ...paragraphs] = tagObject.split('\n\n');
-    const [object, type, name] = headers.split('\n', 3);
-    if (object !== `object ${sha}` || type !== 'type commit') {
-      throw releaseError(commit.sha, `Tag ${tag.name} must be annotated and point directly to this commit.`);
-    }
-    if (name !== `tag ${tag.name}`) {
-      throw releaseError(commit.sha, `Tag ${tag.name} must match its annotated tag object's name.`);
-    }
-    if (!parseReleaseTagAnnotation(paragraphs.join('\n\n'))) {
-      throw releaseError(
-        commit.sha,
-        `Tag ${tag.name} must contain one Image: registry/repository@sha256:<digest> annotation.`
-      );
-    }
+    verifyReleaseTag(git, commit.sha, tag, { allowHistoricalImageRepository: true });
   }
   if (missingTags.size > 0) {
     throw releaseError(
@@ -201,8 +217,9 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
 
 const verifyReleaseChanges = (
   git: Git,
-  { sha, parentSha }: HistoryCommit,
-  versions: ReadonlyMap<string, AppRelease>
+  { sha, parentSha }: Pick<HistoryCommit, 'sha' | 'parentSha'>,
+  versions: ReadonlyMap<string, AppRelease>,
+  previousVersion?: string
 ) => {
   if (!parentSha) throw releaseError(sha, 'A release commit requires a parent with the previous app versions.');
 
@@ -226,7 +243,15 @@ const verifyReleaseChanges = (
     const expected = expectedManifests.get(path);
     if (expected && oldMode === newMode && (oldMode === '100644' || oldMode === '100755')) {
       const { expectedVersion, manifest } = expected;
-      const before = readManifest(git, `${parentSha}:${path}`);
+      const before = readManifest(git, `${parentSha}:${path}`, undefined, {
+        requireStableVersion: previousVersion === undefined
+      });
+      if (previousVersion !== undefined && before.version !== previousVersion) {
+        throw releaseError(
+          sha,
+          `${path} at the parent must declare version ${previousVersion}. Found ${before.version}.`
+        );
+      }
       try {
         checkManifestVersionChange(path, before, manifest, expectedVersion);
       } catch (error) {
@@ -268,13 +293,59 @@ const verifyReleaseCommit = (
   return versions;
 };
 
-export const readStableReleaseBase = (git: Git, history: readonly HistoryCommit[], baseTag: string) => {
+export const verifyHotfixCommit = (
+  git: Git,
+  {
+    sha,
+    parentSha,
+    packageName,
+    version,
+    previousVersion
+  }: {
+    sha: string;
+    parentSha: string;
+    packageName: string;
+    version: string;
+    previousVersion: string;
+  },
+  manifestsAt: (sha: string) => AppManifests
+) => {
+  if (git('cat-file', '-t', sha).trim() !== 'commit') {
+    throw releaseError(sha, 'A hotfix candidate SHA must identify a commit.');
+  }
+  const [header, ...message] = git('cat-file', 'commit', sha).split('\n\n');
+  const parents = header.split('\n').filter((line) => line.startsWith('parent '));
+  if (parents.length !== 1 || parents[0] !== `parent ${parentSha}`) {
+    throw releaseError(sha, `The hotfix candidate must have ${parentSha} as its only parent.`);
+  }
+  const expected = formatReleaseCommit([{ packageName, proposedVersion: version }]);
+  if (message.join('\n\n') !== `${expected.releaseCommitMessage}\n`) {
+    throw releaseError(
+      sha,
+      `The hotfix commit message must declare only ${packageName} at ${version} in the release body.`
+    );
+  }
+  const app = manifestsAt(sha).get(packageName);
+  if (!app) throw releaseError(sha, `The hotfix commit must contain a deployable app manifest for ${packageName}.`);
+  verifyReleaseChanges(
+    git,
+    { sha, parentSha },
+    new Map([[packageName, { ...app, expectedVersion: version }]]),
+    previousVersion
+  );
+};
+
+export const readStableReleaseBase = (
+  git: Git,
+  history: readonly HistoryCommit[],
+  baseTag: string,
+  refs = readReleaseTags(git)
+) => {
   const match = releaseTag.exec(baseTag);
   if (!match) throw new Error(`Hotfix base tag ${JSON.stringify(baseTag)} must name a stable app version.`);
   const [, packageName, baseVersion] = match;
   const canonical = formatReleaseTag(packageName, baseVersion);
   const legacy = formatReleaseTag(packageName, `v${baseVersion}`);
-  const refs = readReleaseTags(git);
   const baseRefs = refs.filter(({ name }) => name === canonical || name === legacy);
   if (baseRefs.length > 1) throw new Error(`Ambiguous hotfix base tags ${canonical} and ${legacy}.`);
   const base = baseRefs.find(({ name }) => name === baseTag);

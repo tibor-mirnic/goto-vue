@@ -84,7 +84,7 @@ The direct command writes one JSON object to stdout and exits `0` for either out
 
 ## Hotfix versions
 
-The internal release code verifies an explicit hotfix release line and calculates and recognizes hotfix version names. Connecting verified lines to version allocation, candidate preparation, publication and the release CLI is planned.
+The internal planner verifies an explicit hotfix release line and allocates its next version. Candidate preparation, publication and release CLI integration are planned.
 
 A hotfix uses the next patch version after its published stable base and adds a one-based `-hotfix.N` suffix. Successive published fixes for the same app and target patch increment `N`. The following example shows how the manifest version appears in both the Git tag and the image version alias.
 
@@ -94,8 +94,14 @@ A hotfix uses the next patch version after its published stable base and adds a 
 | First hotfix          | `1.4.3-hotfix.1` | `@goto/vite-app-1.4.3-hotfix.1` | `registry.example/team/goto/vite-app:1.4.3-hotfix.1` |
 | Second hotfix         | `1.4.3-hotfix.2` | `@goto/vite-app-1.4.3-hotfix.2` | `registry.example/team/goto/vite-app:1.4.3-hotfix.2` |
 
-The internal planner takes one app's published stable tag, a full `refs/heads/` branch ref and the source SHA. The trusted runner supplies the active branch bindings independently of the request, with one branch per app and target patch. It also supplies a full checkout whose branch and release tag refs represent the trusted source tip and published tags. The planner verifies the exact branch tip, the annotated base tag and its release commit on the source's first-parent history. The separate maintenance branch can use any valid name. The returned plan records the app, target patch, selected branch and source SHA, plus both the base tag object and release commit SHAs.
+The internal planner takes one app's published stable tag, a full `refs/heads/` branch ref and the source SHA. The trusted runner supplies the active branch bindings independently of the request, with one branch per app and target patch. It also supplies a full checkout whose branch and release tag refs represent the published state. For a fresh plan, the selected source SHA must equal that branch tip. The separate maintenance branch can use any valid name. The returned plan records the app, target patch, selected branch and source SHA, plus both the base tag object and release commit SHAs.
 
-The planned publication step advances the branch and creates the annotated Git tag in one atomic push, then assigns the image alias to the verified digest. A retry of the same candidate keeps its assigned version and resumes publication with the original digest.
+The planner starts at `.1` and walks published releases for the selected app and target patch in first-parent order after the stable base. The counters must form a consecutive numeric sequence. Each counter requires a direct annotated tag bearing the image reference, a single-parent release commit with the exact app and version, and only the allowed manifest and changelog changes. An off-line tag, missing tag, or conflict in that evidence blocks allocation.
+
+The source manifest must carry the last verified version, or the stable base version before the first hotfix. A fresh plan returns `release` with the next `version` and `gitTag` when the selected app has unreleased image impact. The same image-impact rules apply as for stable planning. At the base, at an already published candidate, or after changes without selected-app image impact, the plan returns `no-release`.
+
+A saved attempt carries the verified app, stable base tag and object IDs, patch target, branch, source SHA, version and candidate SHA. Keep that record and the candidate Git object. The internal planner reuses the original version for a verified unpublished candidate while the published branch still points at its source. It also returns the same candidate and version when the matching tag and candidate are on the selected branch, including after later commits. An advanced branch without that publication or conflicting published evidence requires a fresh plan or resolution of the conflict.
+
+Planning reads the trusted snapshot and assigns a version. The planned publication step rechecks the server's branch and tag refs and settles concurrent plans by advancing the branch and creating the annotated tag in a single atomic push. After confirming Git publication, it assigns the image alias to the verified digest.
 
 Carry the source fix forward to `main` through the usual integration workflow. Keep the hotfix version and release metadata on the selected branch so the next stable release on `main` calculates its version from the integrated change.

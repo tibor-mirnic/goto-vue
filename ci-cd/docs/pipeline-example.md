@@ -145,6 +145,6 @@ jobs:
           images: verified_images.images
 ```
 
-The internal planner verifies the annotated base tag, the source tip and its first-parent ancestry against the checkout. Before publishing, recheck that the selected branch owns the app and target patch. The server checks the expected branch tip and requires the tag ref to be absent before it updates both refs atomically. Confirm the Git result before adding the image alias to the verified digest.
+The internal planner verifies the annotated base tag, the source tip and its first-parent ancestry against the checkout. It allocates the next numeric version from the verified tags on that line when the selected app has unreleased image impact. Before publishing, recheck that the selected branch owns the app and target patch. The server checks the expected branch tip and requires the tag ref to be absent before it updates both refs atomically. Confirm the Git result before adding the image alias to the verified digest.
 
 The first hotfix in this example publishes Git tag `@goto/vite-app-1.4.3-hotfix.1` and image alias `registry.example/team/goto/vite-app:1.4.3-hotfix.1`. The next published fix uses `@goto/vite-app-1.4.3-hotfix.2` and `registry.example/team/goto/vite-app:1.4.3-hotfix.2`. Retain the saved candidate and verified image result across retries so an interrupted run can finish with the same version and digest. [Hotfix numbering and integration into main](release-planner.md#hotfix-versions)
