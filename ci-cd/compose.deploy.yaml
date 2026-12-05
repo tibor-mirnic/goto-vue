@@ -1,0 +1,13 @@
+services:
+  api:
+    image: ${API_IMAGE:?Set API_IMAGE to the published Hono image reference}
+    pull_policy: always
+
+  nuxt:
+    image: ${NUXT_IMAGE:?Set NUXT_IMAGE to the published Nuxt image reference}
+    pull_policy: always
+    environment:
+      API_URL: http://api:4000
+      ENABLE_MOCK_API: 'false'
+    ports:
+      - '127.0.0.1:${NUXT_PORT:?Set NUXT_PORT to a free loopback port}:3000'

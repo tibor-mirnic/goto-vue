@@ -183,3 +183,39 @@ pnpm install --frozen-lockfile
 pnpm exec vp run ready
 pnpm run ci-cd:release:test
 ```
+
+## Run published Hono and Nuxt images
+
+Use a distinct Compose project and env file for each disposable target. Run Compose when `jq` prints a Hono or Nuxt image reference from the completed `published-release.json`. Skip this deployment for a no-release result or a Vite-only publication. [Publication output](pipeline-example.md)
+
+```bash
+jq -r '
+  select(.status == "completed") | .images[]
+  | select(.directory == "apps/api" or .directory == "apps/nuxt")
+  | [.directory, (.repository + "@" + .digest)] | @tsv
+' published-release.json
+```
+
+Keep the target's current references for `apps/api` and `apps/nuxt` in its env file, for example `/tmp/goto-dev.env`. Pick a free loopback port for that target.
+
+```dotenv
+API_IMAGE=registry.example/team/goto/api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+NUXT_IMAGE=registry.example/team/goto/nuxt-app@sha256:2222222222222222222222222222222222222222222222222222222222222222
+NUXT_PORT=39101
+```
+
+```bash
+docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml up -d
+docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml ps
+curl -fsS --retry 10 --retry-all-errors --retry-max-time 20 --max-time 2 \
+  http://127.0.0.1:39101/api/palettes/aurora
+curl -fsS http://127.0.0.1:39101/palette-ssr
+```
+
+For a Nuxt-only release, update only `NUXT_IMAGE` in the same env file. Compose resolves both image variables and updates the selected service. Nuxt reaches the existing Hono service at `http://api:4000`. For an API-only release, update `API_IMAGE` and select `api` in the command.
+
+```bash
+docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml up -d --no-deps nuxt
+```
+
+To check a service's running image, use `docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' <container>` and compare the reference and image ID with the release and `docker image inspect --format '{{.Id}}' <repository@digest>`. Use the same Compose project and env file with `down` to tear down the disposable target.
