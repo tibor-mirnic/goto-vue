@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -16,18 +15,8 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { type Image, checked, env, lookup, reference, root, run, sha256, tagReference } from './publicationHarness.ts';
 import { verifyRuntimeImages } from './runtime.ts';
-
-type Image = {
-  packageName: string;
-  directory: string;
-  version: string;
-  repository: string;
-  candidateTag: string;
-  digest: string;
-};
-
-const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const sourceSha = 'a3c5a95dfc22692e04960dddf78f3c25491848b6';
 const onboardingSha = '6e29b1882db8ea40387f56526257fb165c8912d6';
 const apps = [
@@ -35,41 +24,7 @@ const apps = [
   { packageName: '@goto/nuxt-app', directory: 'apps/nuxt', version: '0.1.0' },
   { packageName: '@goto/vite-app', directory: 'apps/vite', version: '0.1.0' }
 ];
-const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
-const env: NodeJS.ProcessEnv = { ...gitEnv, GIT_OPTIONAL_LOCKS: '0', NODE_DISABLE_COMPILE_CACHE: '1' };
-const run = (tool: string, args: string[], cwd = root, toolEnv: NodeJS.ProcessEnv = env) => {
-  const result = spawnSync(tool, args, { cwd, env: toolEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (result.error) throw result.error;
-  return result;
-};
-const checked = (tool: string, args: string[], cwd = root) => {
-  const result = run(tool, args, cwd);
-  assert.equal(result.status, 0, `${tool} ${args.join(' ')}\n${result.stderr}`);
-  return result.stdout;
-};
-const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const docker = (...args: string[]) => checked('docker', args).trim();
-const reference = ({ repository, digest }: Image) => `${repository}@${digest}`;
-const tagReference = ({ repository, candidateTag }: Omit<Image, 'digest'>) => `${repository}:${candidateTag}`;
-const mediaTypes = [
-  'application/vnd.oci.image.index.v1+json',
-  'application/vnd.oci.image.manifest.v1+json',
-  'application/vnd.docker.distribution.manifest.list.v2+json',
-  'application/vnd.docker.distribution.manifest.v2+json'
-];
-
-const lookup = async (repository: string, selector: string) => {
-  const [host, ...path] = repository.split('/');
-  const response = await fetch(`http://${host}/v2/${path.join('/')}/manifests/${selector}`, {
-    headers: { Accept: mediaTypes.join(', ') },
-    signal: AbortSignal.timeout(10000)
-  });
-  if (response.status === 404) return undefined;
-  assert.equal(response.status, 200, `${response.url} returned HTTP ${response.status}`);
-  const digest = `sha256:${sha256(Buffer.from(await response.arrayBuffer()))}`;
-  assert.equal(response.headers.get('docker-content-digest'), digest);
-  return digest;
-};
 
 const rehearse = async (registry: string, builder: string, evidence: string, fixture: string) => {
   const write = (file: string, text: string) => writeFileSync(join(evidence, file), text);
@@ -258,21 +213,31 @@ const rehearse = async (registry: string, builder: string, evidence: string, fix
 
 const { values } = parseArgs({
   options: {
+    scenario: { type: 'string', default: 'images' },
     registry: { type: 'string' },
     builder: { type: 'string' },
     'evidence-dir': { type: 'string' }
   }
 });
-const { registry, builder, 'evidence-dir': evidenceDir } = values;
+const { scenario, registry, builder, 'evidence-dir': evidenceDir } = values;
 assert(
   registry && /^127\.0\.0\.1:\d{1,5}$/.test(registry) && builder && evidenceDir,
   'Use --registry 127.0.0.1:<port> --builder <name> --evidence-dir <empty directory>.'
 );
+assert(['images', 'stable', 'hotfix'].includes(scenario), 'Use --scenario images, stable or hotfix.');
 const evidence = realpathSync(evidenceDir);
 assert.deepEqual(readdirSync(evidence), [], 'The evidence directory must be empty.');
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'goto-release-rehearsal-')));
 try {
-  await rehearse(registry, builder, evidence, fixture);
+  if (scenario === 'stable') {
+    const { rehearseStable } = await import('./stable.ts');
+    await rehearseStable(registry, builder, evidence, fixture);
+  } else if (scenario === 'hotfix') {
+    const { rehearseHotfix } = await import('./hotfix.ts');
+    await rehearseHotfix(registry, builder, evidence, fixture);
+  } else {
+    await rehearse(registry, builder, evidence, fixture);
+  }
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }
