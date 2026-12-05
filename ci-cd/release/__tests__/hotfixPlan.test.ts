@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
+import { inspectTrustedHotfix } from '../hotfixContext.ts';
+import { inspectHotfixPlan } from '../hotfixPlan.ts';
 import { createHotfixReleasePlan } from '../plan.ts';
 
 const packageName = '@sample/frontend';
@@ -18,6 +20,7 @@ const legacyTag = `${packageName}-v${baseVersion}`;
 const branchRef = 'refs/heads/maintenance/blue-team';
 const competingRef = 'refs/heads/customer-recovery';
 const image = `Image: registry.example.test/team/frontend@sha256:${'b'.repeat(64)}`;
+const currentPolicyAnnotation = `${image}\nHotfix-Impact-Policy: 2`;
 const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 
 let cwd: string;
@@ -71,19 +74,19 @@ const sourceOn = (ref: string, baseSha: string) => {
 
 const binding = { packageName, targetVersion, branchRef };
 
-const planFrom = (
-  sourceSha: string,
-  baseTag = canonicalTag,
-  selectedRef = branchRef,
-  activeBranches = [binding],
-  savedAttempt?: Parameters<typeof createHotfixReleasePlan>[0]['savedAttempt']
-) =>
+const planFrom = (sourceSha: string, baseTag = canonicalTag, selectedRef = branchRef, activeBranches = [binding]) =>
   createHotfixReleasePlan({
     cwd,
     selection: { baseTag, branchRef: selectedRef, sourceSha },
-    activeBranches,
-    savedAttempt
+    activeBranches
   });
+
+const savedHotfix = (sourceSha: string, candidateSha: string) => ({
+  selection: { baseTag: canonicalTag, branchRef, sourceSha },
+  activeBranches: [binding],
+  baseTagSha: git('rev-parse', `refs/tags/${canonicalTag}`),
+  candidateSha
+});
 
 const startHotfix = () => {
   const baseSha = release();
@@ -103,6 +106,79 @@ const fix = (description: string) => {
   return commit(`fix: ${description}`);
 };
 
+const ignoreNpmrc = () => {
+  write('.dockerignore', '.npmrc\n');
+  write('.npmrc', 'engine-strict=false\n');
+  commit('build: establish the Docker context');
+};
+
+const changeIgnoredNpmrc = () => {
+  write('.npmrc', 'engine-strict=true\n');
+  return commit('fix: enable engine checks');
+};
+
+const workerBaseVersion = '2.0.1';
+const workerTargetVersion = '2.0.2';
+const firstWorkerVersion = `${workerTargetVersion}-hotfix.1`;
+const workerBaseTag = `${otherApp}-${workerBaseVersion}`;
+const independentApp = '@sample/console';
+const independentManifestPath = 'apps/console/package.json';
+const independentBaseVersion = '3.1.1';
+const independentBaseTag = `${independentApp}-${independentBaseVersion}`;
+const sharedBranches = [
+  binding,
+  { packageName: otherApp, targetVersion: workerTargetVersion, branchRef },
+  { packageName: independentApp, targetVersion: '3.1.2', branchRef }
+];
+
+const startSharedHotfixLine = () => {
+  const dependentManifest = (version: string) => ({
+    name: packageName,
+    version,
+    dependencies: { [otherApp]: 'workspace:*' }
+  });
+  write(manifestPath, JSON.stringify(dependentManifest('1.4.1')));
+  manifest(independentManifestPath, independentApp, '3.1.0');
+  commit('chore: add console and link the frontend to its worker');
+
+  manifest(otherManifestPath, otherApp, workerBaseVersion);
+  const workerBaseSha = commit(`chore: release 1 app\n\n${otherApp}:v${workerBaseVersion}`);
+  annotate(workerBaseTag, workerBaseSha);
+
+  write(manifestPath, JSON.stringify(dependentManifest(baseVersion)));
+  manifest(independentManifestPath, independentApp, independentBaseVersion);
+  const baseSha = commit(
+    `chore: release 2 apps\n\n${independentApp}:v${independentBaseVersion}\n${packageName}:v${baseVersion}`
+  );
+  for (const tag of [canonicalTag, independentBaseTag]) annotate(tag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  return (version: string, annotation = image) => {
+    write(manifestPath, JSON.stringify(dependentManifest(version)));
+    const candidateSha = commit(`chore: release 1 app\n\n${packageName}:v${version}`);
+    annotate(`${packageName}-${version}`, candidateSha, annotation);
+    return candidateSha;
+  };
+};
+
+const workerFix = (description: string) => {
+  write('apps/worker/index.ts', `// ${description}\n`);
+  return commit(`fix: ${description}`);
+};
+
+const workerCandidate = (version: string) => {
+  manifest(otherManifestPath, otherApp, version);
+  return commit(`chore: release 1 app\n\n${otherApp}:v${version}`);
+};
+
+const publishWorker = (version: string, annotation = image) => {
+  const candidateSha = workerCandidate(version);
+  annotate(`${otherApp}-${version}`, candidateSha, annotation);
+  return candidateSha;
+};
+
+const inspectSharedLine = (sourceSha: string, baseTag = canonicalTag) =>
+  inspectHotfixPlan({ cwd, selection: { baseTag, branchRef, sourceSha }, activeBranches: sharedBranches });
+
 test('allocates the first version and advances after verified publication', () => {
   const sourceSha = startHotfix();
   const firstVersion = hotfixVersion(1);
@@ -115,13 +191,264 @@ test('allocates the first version and advances after verified publication', () =
   expect(planFrom(fix('support empty responses'))).toMatchObject({ status: 'release', version: hotfixVersion(2) });
 });
 
-test('keeps the same saved candidate and version before and after publication and a branch advance', () => {
-  const sourceSha = startHotfix();
-  const plan = planFrom(sourceSha);
+test('retries an earlier policy hotfix and advances its sequence while applying current rules to fresh work', () => {
+  ignoreNpmrc();
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  const sourceSha = changeIgnoredNpmrc();
+  const version = hotfixVersion(1);
+  const gitTag = `${packageName}-${version}`;
+  expect(planFrom(sourceSha).status).toBe('no-release');
+
+  git('switch', '-q', '--detach', sourceSha);
+  const candidateSha = hotfixCandidate(version);
+  const retry = () => inspectTrustedHotfix(cwd, savedHotfix(sourceSha, candidateSha));
+  expect(retry).toThrow('Saved hotfix attempt requires unreleased image impact');
+
+  annotate(gitTag, candidateSha);
+  git('update-ref', branchRef, candidateSha, sourceSha);
+  expect(planFrom(candidateSha).status).toBe('no-release');
+  expect(retry().plan).toMatchObject({ version, candidateSha });
+
+  git('switch', '-q', branchRef.slice('refs/heads/'.length));
+  const nextSha = fix('handle empty results');
+  expect(inspectSharedLine(nextSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    priorHotfixTags: [{ name: gitTag, objectSha: git('rev-parse', `refs/tags/${gitTag}`) }],
+    app: { contributions: [{ sha: nextSha }] }
+  });
+  expect(retry().plan).toMatchObject({ version, candidateSha });
+});
+
+test('preserves a published hotfix based on the earlier Vue build heuristic', () => {
+  write(
+    'apps/frontend/vite.config.ts',
+    'export default { run: { tasks: { check: "node ../../tooling/vueTsc.cjs" } } };\n'
+  );
+  write('tooling/vueTsc.cjs', 'module.exports = () => 1;\n');
+  commit('build: add the Vue check');
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  write('tooling/vueTsc.cjs', 'module.exports = () => 2;\n');
+  const sourceSha = commit('fix: correct the Vue check');
+  expect(planFrom(sourceSha).status).toBe('no-release');
+
   const version = hotfixVersion(1);
   const candidateSha = hotfixCandidate(version);
-  const savedAttempt = { ...plan, version, candidateSha };
-  const retry = () => planFrom(sourceSha, canonicalTag, branchRef, [binding], savedAttempt);
+  annotate(`${packageName}-${version}`, candidateSha);
+  expect(inspectTrustedHotfix(cwd, savedHotfix(sourceSha, candidateSha)).plan).toMatchObject({ version, candidateSha });
+});
+
+test.each([
+  ['Hotfix-Impact-Policy: 2', 'requires unreleased image impact'],
+  ['Hotfix-Impact-Policy: 99', 'unsupported or repeated Hotfix-Impact-Policy'],
+  ['Hotfix-Impact-Policy: 2\nHotfix-Impact-Policy: 99', 'unsupported or repeated Hotfix-Impact-Policy']
+])('validates a published hotfix with policy declaration %j', (declaration, error) => {
+  ignoreNpmrc();
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
+  changeIgnoredNpmrc();
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  annotate(`${packageName}-${version}`, candidateSha, `${image}\n${declaration}`);
+
+  expect(() => planFrom(candidateSha)).toThrow(error);
+});
+
+test('preserves a shared worker fix as impact and ignores its verified hotfix metadata for other apps', () => {
+  const publishFrontend = startSharedHotfixLine();
+  const sourceSha = workerFix('handle empty jobs');
+  expect(inspectSharedLine(sourceSha)).toMatchObject({
+    plan: { version: hotfixVersion(1) },
+    app: { contributions: [{ sha: sourceSha }] }
+  });
+  expect(inspectSharedLine(sourceSha, workerBaseTag).plan.version).toBe(firstWorkerVersion);
+
+  const frontendReleaseSha = publishFrontend(hotfixVersion(1));
+  expect(inspectSharedLine(frontendReleaseSha, workerBaseTag)).toMatchObject({
+    plan: { version: firstWorkerVersion },
+    app: { contributions: [{ sha: sourceSha }] }
+  });
+  const workerReleaseSha = publishWorker(firstWorkerVersion);
+  git('tag', 'build-2026.1.0', workerReleaseSha);
+
+  expect(inspectSharedLine(workerReleaseSha).plan.status).toBe('no-release');
+  expect(inspectSharedLine(workerReleaseSha, workerBaseTag).plan.status).toBe('no-release');
+  expect(inspectSharedLine(workerReleaseSha, independentBaseTag).plan.status).toBe('no-release');
+
+  const newSourceSha = workerFix('retry stalled jobs');
+  expect(inspectSharedLine(newSourceSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: newSourceSha }] }
+  });
+  expect(inspectSharedLine(newSourceSha, independentBaseTag).plan.status).toBe('no-release');
+});
+
+test('uses a verified worker publication on the shared line despite a later worker release on a different branch', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+  const sharedTip = publishWorker(firstWorkerVersion);
+
+  git('switch', '-qC', competingRef.slice('refs/heads/'.length), sharedTip);
+  workerFix('handle sequential jobs');
+  publishWorker(`${workerTargetVersion}-hotfix.2`);
+
+  expect(inspectSharedLine(sharedTip).plan.status).toBe('no-release');
+});
+
+test('keeps an earlier verified worker release excluded after a later malformed tag', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+  publishWorker(firstWorkerVersion);
+
+  write('docs/help.md', 'Worker documentation\n');
+  const docsSha = commit('docs: describe worker behavior');
+  const malformedTag = `${otherApp}-${workerTargetVersion}-hotfix.2`;
+  git('tag', malformedTag, docsSha);
+
+  expect(() => inspectSharedLine(docsSha, workerBaseTag)).toThrow(`Tag ${malformedTag} must be annotated`);
+  expect(inspectSharedLine(docsSha).plan.status).toBe('no-release');
+
+  const sourceSha = workerFix('retry stalled jobs');
+  const claimSha = publishWorker(`${workerTargetVersion}-hotfix.3`);
+  expect(inspectSharedLine(claimSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: sourceSha }, { sha: claimSha }] }
+  });
+});
+
+test.each(['direct', 'nested'])('retains a worker release with a conflicting %s tag on the same commit', (kind) => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+  const claimSha = publishWorker(firstWorkerVersion);
+  annotate(`${otherApp}-v${firstWorkerVersion}`, kind === 'nested' ? `${otherApp}-${firstWorkerVersion}` : claimSha);
+
+  expect(inspectSharedLine(claimSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: claimSha }] }
+  });
+});
+
+test('keeps a verified worker release excluded despite another app tagging the same commit', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+  const workerReleaseSha = publishWorker(firstWorkerVersion);
+  annotate(`${independentApp}-3.1.2-hotfix.1`, workerReleaseSha);
+
+  expect(() => inspectSharedLine(workerReleaseSha, independentBaseTag)).toThrow(
+    `The hotfix commit message must declare only ${independentApp}`
+  );
+  expect(inspectSharedLine(workerReleaseSha).plan.status).toBe('no-release');
+});
+
+test('keeps a tagged worker release with no new worker impact in the dependent frontend history', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishWorker(firstWorkerVersion);
+  publishFrontend(hotfixVersion(1));
+
+  const secondWorkerVersion = `${workerTargetVersion}-hotfix.2`;
+  const claimSha = publishWorker(secondWorkerVersion, currentPolicyAnnotation);
+  expect(() => inspectSharedLine(claimSha, workerBaseTag)).toThrow(
+    `Published hotfix ${otherApp}-${secondWorkerVersion} requires unreleased image impact`
+  );
+  expect(inspectSharedLine(claimSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: claimSha }] }
+  });
+});
+
+test('excludes verified sibling hotfix metadata published under the earlier policy', () => {
+  ignoreNpmrc();
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishWorker(firstWorkerVersion);
+  publishFrontend(hotfixVersion(1));
+
+  changeIgnoredNpmrc();
+  const workerReleaseSha = publishWorker(`${workerTargetVersion}-hotfix.2`);
+  expect(inspectSharedLine(workerReleaseSha, workerBaseTag).plan.status).toBe('no-release');
+  expect(inspectSharedLine(workerReleaseSha).plan.status).toBe('no-release');
+});
+
+test('keeps a tagged worker release whose preceding version has no verified tag in frontend history', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  workerCandidate(firstWorkerVersion);
+  publishFrontend(hotfixVersion(1));
+  const newSourceSha = workerFix('retry stalled jobs');
+  const claimSha = publishWorker(`${workerTargetVersion}-hotfix.2`);
+
+  expect(inspectSharedLine(claimSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: newSourceSha }, { sha: claimSha }] }
+  });
+});
+
+test.each(['untagged metadata', 'tagged source edit'])('retains a worker release claim with %s', (claim) => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+
+  if (claim === 'tagged source edit') write('apps/worker/index.ts', '// Handle stalled jobs\n');
+  const claimSha = workerCandidate(firstWorkerVersion);
+  if (claim === 'tagged source edit') annotate(`${otherApp}-${firstWorkerVersion}`, claimSha);
+
+  expect(inspectSharedLine(claimSha)).toMatchObject({
+    plan: { version: hotfixVersion(2) },
+    app: { contributions: [{ sha: claimSha }] }
+  });
+});
+
+test('requires a frontend hotfix with the current policy to have impact beyond verified worker release metadata', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+
+  publishWorker(firstWorkerVersion);
+
+  const frontendReleaseSha = publishFrontend(hotfixVersion(2), currentPolicyAnnotation);
+  expect(() => inspectSharedLine(frontendReleaseSha)).toThrow(
+    `Published hotfix ${packageName}-${hotfixVersion(2)} requires unreleased image impact`
+  );
+});
+
+test('preserves a previously published frontend hotfix whose only historical impact was worker release metadata', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+  const sourceSha = publishWorker(firstWorkerVersion);
+  expect(inspectSharedLine(sourceSha).plan.status).toBe('no-release');
+
+  const version = hotfixVersion(2);
+  const candidateSha = publishFrontend(version);
+  expect(inspectTrustedHotfix(cwd, savedHotfix(sourceSha, candidateSha)).plan).toMatchObject({ version, candidateSha });
+  expect(inspectSharedLine(candidateSha).plan.status).toBe('no-release');
+});
+
+test('ignores a verified stable worker release when scoring dependent frontend hotfix impact', () => {
+  const publishFrontend = startSharedHotfixLine();
+  workerFix('handle empty jobs');
+  publishFrontend(hotfixVersion(1));
+
+  const workerReleaseSha = publishWorker(workerTargetVersion);
+
+  expect(inspectSharedLine(workerReleaseSha).plan.status).toBe('no-release');
+});
+
+test('keeps the same saved candidate and version before and after publication and a branch advance', () => {
+  const sourceSha = startHotfix();
+  const version = hotfixVersion(1);
+  const candidateSha = hotfixCandidate(version);
+  const context = savedHotfix(sourceSha, candidateSha);
+  const retry = () => inspectTrustedHotfix(cwd, context).plan;
   git('update-ref', branchRef, sourceSha, candidateSha);
   expect(retry()).toMatchObject({ status: 'release', version, candidateSha });
 
@@ -145,14 +472,14 @@ test('requires unreleased image impact for the selected app before assigning a v
   expect(planFrom(fix('update frontend rendering'))).toMatchObject({ status: 'release', version: hotfixVersion(1) });
 });
 
-test('checks that every published hotfix follows a source change affecting the selected app', () => {
+test.each([image, currentPolicyAnnotation])('requires source impact for annotated hotfix %j', (annotation) => {
   const baseSha = release();
   annotate(canonicalTag, baseSha);
   git('switch', '-qC', branchRef.slice('refs/heads/'.length), baseSha);
   write('apps/frontend/README.md', 'Frontend documentation\n');
   commit('docs: describe frontend');
   const version = hotfixVersion(1);
-  annotate(`${packageName}-${version}`, hotfixCandidate(version));
+  annotate(`${packageName}-${version}`, hotfixCandidate(version), annotation);
   const sourceSha = fix('handle empty results');
 
   expect(() => planFrom(sourceSha)).toThrow('requires unreleased image impact for the selected app');
@@ -283,11 +610,10 @@ test('rejects a hotfix release whose candidate includes a source edit', () => {
 
 test('rejects a stale saved attempt and refuses to reuse the version after a competing publication', () => {
   const sourceSha = startHotfix();
-  const plan = planFrom(sourceSha);
   const version = hotfixVersion(1);
   const candidateSha = hotfixCandidate(version);
-  const savedAttempt = { ...plan, version, candidateSha };
-  const retry = () => planFrom(sourceSha, canonicalTag, branchRef, [binding], savedAttempt);
+  const context = savedHotfix(sourceSha, candidateSha);
+  const retry = () => inspectTrustedHotfix(cwd, context).plan;
 
   git('update-ref', branchRef, sourceSha, candidateSha);
   git('restore', '--source', sourceSha, '--staged', '--worktree', '--', manifestPath);
@@ -300,20 +626,33 @@ test('rejects a stale saved attempt and refuses to reuse the version after a com
 
 test('requires the saved attempt identity and exact candidate from the selected source', () => {
   const sourceSha = startHotfix();
-  const plan = planFrom(sourceSha);
   const version = hotfixVersion(1);
   const candidateSha = hotfixCandidate(version);
   git('update-ref', branchRef, sourceSha, candidateSha);
-  const savedAttempt = { ...plan, version, candidateSha };
-  const retry = (attempt: typeof savedAttempt) => planFrom(sourceSha, canonicalTag, branchRef, [binding], attempt);
+  const context = savedHotfix(sourceSha, candidateSha);
+  const retry = (attempt: typeof context) => inspectTrustedHotfix(cwd, attempt);
 
-  expect(() => retry({ ...savedAttempt, branchRef: competingRef })).toThrow('must match the verified app, base');
-  expect(() => retry({ ...savedAttempt, baseTagSha: sourceSha })).toThrow('must match the verified app, base');
-  expect(() => retry({ ...savedAttempt, sourceSha: initialSha })).toThrow('must match the verified app, base');
-  expect(() => retry({ ...savedAttempt, version: hotfixVersion(2) })).toThrow(
-    'conflicts with the verified next version'
+  git('update-ref', competingRef, sourceSha);
+  expect(() => retry({ ...context, selection: { ...context.selection, branchRef: competingRef } })).toThrow(
+    'only active branch'
   );
-  expect(() => retry({ ...savedAttempt, candidateSha: sourceSha })).toThrow('must have');
+  expect(() => retry({ ...context, baseTagSha: sourceSha })).toThrow('must match the trusted tag object');
+  expect(() => retry({ ...context, selection: { ...context.selection, sourceSha: initialSha } })).toThrow(
+    'Saved hotfix attempt is stale'
+  );
+
+  git('switch', '-q', '--detach', sourceSha);
+  const wrongVersion = hotfixCandidate(hotfixVersion(2));
+  expect(() => retry({ ...context, candidateSha: wrongVersion })).toThrow('conflicts with the verified next version');
+  const wrongParent = git(
+    'commit-tree',
+    `${candidateSha}^{tree}`,
+    '-p',
+    initialSha,
+    '-m',
+    `chore: release 1 app\n\n${packageName}:v${version}`
+  );
+  expect(() => retry({ ...context, candidateSha: wrongParent })).toThrow('must have');
 });
 
 beforeEach(() => {

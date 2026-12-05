@@ -4,13 +4,15 @@ import { load } from 'js-yaml';
 import type { Git } from './manifests.ts';
 
 const productionFields = ['dependencies', 'optionalDependencies', 'peerDependencies'] as const;
+export const taskDependencyFields = ['dependencies', 'devDependencies', 'peerDependencies'] as const;
+type DependencyField = (typeof productionFields)[number] | (typeof taskDependencyFields)[number];
 const appDirectory = /^apps\/[^/]+$/;
 const e2eDirectory = /^apps\/[^/]+-e2e(?:\/|$)/;
 
 type Manifest = {
   name: string;
   scripts?: Record<string, string>;
-} & Partial<Record<(typeof productionFields)[number], Record<string, string>>>;
+} & Partial<Record<DependencyField, Record<string, string>>>;
 
 export type WorkspacePackage = { directory: string; manifest: Manifest };
 
@@ -25,7 +27,7 @@ export type Workspace = {
 
 export const isE2ePath = (path: string) => e2eDirectory.test(path);
 
-const parseWorkspacePatterns = (yaml: string, location: string): readonly string[] => {
+export const parseWorkspacePatterns = (yaml: string, location: string): readonly string[] => {
   try {
     const config = load(yaml);
     if (config === undefined || config === null) return [];
@@ -64,7 +66,7 @@ const parseManifest = (content: string, location: string): Manifest => {
   try {
     const manifest = JSON.parse(content) as Manifest;
     if (typeof manifest?.name !== 'string' || !manifest.name) throw new Error('Expected a package name.');
-    for (const field of [...productionFields, 'scripts'] as const) {
+    for (const field of [...productionFields, 'devDependencies', 'scripts'] as const) {
       const value = manifest[field];
       if (value === undefined) continue;
       if (
@@ -132,7 +134,7 @@ export const createWorkspaceReader = (git: Git) => {
   };
 };
 
-const workspaceDependency = (workspace: Workspace, owner: WorkspacePackage, name: string, specifier: string) => {
+export const workspaceDependency = (workspace: Workspace, owner: WorkspacePackage, name: string, specifier: string) => {
   const [protocol, ...suffix] = specifier.split(':');
   const target = suffix.join(':');
   if (['workspace', 'link', 'file'].includes(protocol) && /^\.\.?(?:\/|$)/.test(target)) {
@@ -148,14 +150,14 @@ const workspaceDependency = (workspace: Workspace, owner: WorkspacePackage, name
   return undefined;
 };
 
-export const productionPaths = (workspace: Workspace, app: string) => {
+const dependencyPaths = (workspace: Workspace, app: string, fields: readonly DependencyField[]) => {
   const paths = new Map<string, readonly string[]>();
   const queue = [[app]];
   for (const path of queue) {
     const owner = workspace.packages.get(path[path.length - 1]);
     if (owner === undefined || paths.has(owner.directory)) continue;
     paths.set(owner.directory, path);
-    const dependencies = productionFields
+    const dependencies = fields
       .flatMap((field) => Object.entries(owner.manifest[field] ?? {}))
       .map(([name, specifier]) => workspaceDependency(workspace, owner, name, specifier)?.manifest.name)
       .filter((name): name is string => name !== undefined)
@@ -164,3 +166,9 @@ export const productionPaths = (workspace: Workspace, app: string) => {
   }
   return paths;
 };
+
+export const productionPaths = (workspace: Workspace, app: string) => dependencyPaths(workspace, app, productionFields);
+
+// Vite+ selects transitive workspace packages from these fields for vp run --filter <package>^....
+export const taskDependencyPaths = (workspace: Workspace, app: string) =>
+  dependencyPaths(workspace, app, taskDependencyFields);

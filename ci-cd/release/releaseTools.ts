@@ -5,14 +5,11 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 
-type ReleaseTool = 'Changesets CLI' | 'Vite+ formatter';
-
-export const requireReleaseTool = (cwd: string, tool: ReleaseTool) => {
-  const path = tool === 'Changesets CLI' ? '@changesets/cli/bin.js' : 'vite-plus/bin/vp';
-  const executable = join(cwd, 'node_modules', path);
+export const requireFormatter = (cwd: string) => {
+  const executable = join(cwd, 'node_modules/vite-plus/bin/vp');
   if (!existsSync(executable)) {
     throw new Error(
-      `The ${tool} is unavailable in the release workspace. Complete dependency installation before release.`
+      'The Vite+ formatter is unavailable in the release workspace. Complete dependency installation before release.'
     );
   }
   return executable;
@@ -21,11 +18,9 @@ export const requireReleaseTool = (cwd: string, tool: ReleaseTool) => {
 export const runReleaseTool = async (
   cwd: string,
   env: NodeJS.ProcessEnv,
-  tool: ReleaseTool,
-  args: readonly string[],
+  command: readonly string[],
   input?: string
 ) => {
-  const command = [requireReleaseTool(cwd, tool), ...args];
   try {
     const child = exec(process.execPath, command, {
       cwd,
@@ -33,11 +28,7 @@ export const runReleaseTool = async (
         ...env,
         NODE_DISABLE_COMPILE_CACHE: '1',
         GIT_NO_LAZY_FETCH: '1',
-        GIT_OPTIONAL_LOCKS: '0',
-        // Changesets invokes git diff, which refreshes cached file metadata by default.
-        GIT_CONFIG_COUNT: '1',
-        GIT_CONFIG_KEY_0: 'diff.autoRefreshIndex',
-        GIT_CONFIG_VALUE_0: 'false'
+        GIT_OPTIONAL_LOCKS: '0'
       },
       maxBuffer: 64 * 1024 * 1024
     });
@@ -55,3 +46,6 @@ export const runReleaseTool = async (
     });
   }
 };
+
+export const formatReleaseFiles = (cwd: string, env: NodeJS.ProcessEnv, args: readonly string[], input?: string) =>
+  runReleaseTool(cwd, env, [requireFormatter(cwd), 'fmt', ...args], input);

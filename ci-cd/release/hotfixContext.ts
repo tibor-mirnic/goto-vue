@@ -15,6 +15,16 @@ const isBranchBinding = (binding: unknown): binding is BranchBinding =>
   typeof binding.targetVersion === 'string' &&
   typeof binding.branchRef === 'string';
 
+export const readCurrentHotfixOwners = (path: string): HotfixSelectionOptions['activeBranches'] => {
+  const input: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (!isRecord(input) || !Array.isArray(input.activeBranches) || !input.activeBranches.every(isBranchBinding)) {
+    throw new Error(
+      'Current protected hotfix ownership requires activeBranches with packageName, targetVersion and branchRef.'
+    );
+  }
+  return input.activeBranches;
+};
+
 export const readHotfixContext = (
   path: string,
   sourceSha: string | undefined,
@@ -47,7 +57,7 @@ export const inspectTrustedHotfix = (cwd: string, hotfix: TrustedHotfixContext, 
     git: git ?? gitIn(cwd, environment),
     selection,
     activeBranches,
-    ...(candidateSha === undefined ? {} : { expectedCandidateSha: candidateSha })
+    expectedCandidateSha: candidateSha
   });
   if (result.plan.baseTagSha !== baseTagSha) {
     throw new Error(`Hotfix base tag ${selection.baseTag} must match the trusted tag object ${baseTagSha}.`);

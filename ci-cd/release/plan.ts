@@ -1,7 +1,8 @@
+import { readHistoricalReleaseVersions } from './changesets.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
-import { readReleaseHistory } from './history.ts';
+import { type ReleaseHistory, gitIn, readReleaseHistory } from './history.ts';
 import { mapReleaseImpact } from './impact.ts';
-import { type AppVersionPlan, calculateReleaseVersions } from './versions.ts';
+import { type AppReleaseChanges, type AppVersionPlan, groupReleaseChanges } from './versions.ts';
 
 export { createHotfixReleasePlan } from './hotfixPlan.ts';
 
@@ -22,10 +23,17 @@ export type ReleasePlan = {
 type Stage = 'release history' | 'image impact' | 'release version calculation';
 type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
 
-export const createReleasePlan = async (
-  options: Parameters<typeof readReleaseHistory>[0],
+type StableReleaseOptions = Parameters<typeof readReleaseHistory>[0];
+export type StableReleaseSelection = {
+  history: ReleaseHistory;
+  changes: readonly AppReleaseChanges[];
+};
+
+const withStableSelection = async <Result>(
+  options: StableReleaseOptions,
+  inspect: (selection: StableReleaseSelection) => Result | Promise<Result>,
   report?: ReportProgress
-): Promise<ReleasePlan> => {
+): Promise<Result> => {
   report?.('Starting', 'release history');
   const history = readReleaseHistory(options);
   const packageNames = Object.keys(history.apps).sort((left, right) => left.localeCompare(right, 'en'));
@@ -36,14 +44,22 @@ export const createReleasePlan = async (
   report?.('Completed', 'image impact', Array.from(new Set(impact.flatMap(({ apps }) => Object.keys(apps)))).sort());
 
   report?.('Starting', 'release version calculation');
-  const releases = await calculateReleaseVersions({ history, impact });
+  const changes = await groupReleaseChanges({ history, impact });
+  const result = await inspect({ history, changes });
   report?.(
     'Completed',
     'release version calculation',
-    releases.map(({ packageName }) => packageName)
+    changes.map(({ packageName }) => packageName)
   );
+  return result;
+};
 
+export const selectStableRelease = (options: StableReleaseOptions, report?: ReportProgress) =>
+  withStableSelection(options, (selection) => selection, report);
+
+export const projectStableRelease = (history: ReleaseHistory, releases: readonly AppVersionPlan[]): ReleasePlan => {
   const releasesByName = new Map(releases.map((app) => [app.packageName, app]));
+  const packageNames = Object.keys(history.apps).sort((left, right) => left.localeCompare(right, 'en'));
   const apps = packageNames.map((packageName): AppVersionPlan | UnaffectedApp => {
     const { baselineSha, currentVersion } = history.apps[packageName];
     return (
@@ -76,3 +92,9 @@ export const createReleasePlan = async (
     gitTags: releases.map(({ packageName, proposedVersion }) => formatReleaseTag(packageName, proposedVersion))
   };
 };
+
+export const previewStableRelease = async (cwd: string, { history, changes }: StableReleaseSelection) =>
+  projectStableRelease(history, await readHistoricalReleaseVersions(gitIn(cwd), history.sourceSha, changes));
+
+export const createReleasePlan = (options: StableReleaseOptions, report?: ReportProgress) =>
+  withStableSelection(options, (selection) => previewStableRelease(options.cwd, selection), report);

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { calculateReleaseVersions, mapReleaseImpact, readReleaseHistory } from '../../release.ts';
+import { groupReleaseChanges } from '../versions.ts';
 
 const backend = '@sample/backend';
 const frontend = '@sample/frontend';
@@ -93,6 +94,61 @@ test('calculates first patch and minor versions independently from a direct push
       contributions: [{ sha: featureSha, subject: feature, reasons: appReason(frontendFile) }]
     }
   ]);
+});
+
+test('gives Changesets one ordered input per affected app with its highest bump', async () => {
+  write(sharedFile, 'correct job status');
+  const fix = 'fix: correct job status';
+  const fixSha = commit(fix);
+  write(backendFile, 'retry an empty job');
+  const feature = 'feat: retry empty jobs';
+  const sourceSha = commit(feature);
+
+  expect(await versions(sourceSha)).toEqual([
+    {
+      packageName: backend,
+      baselineSha: onboardingSha,
+      currentVersion: '0.0.0',
+      proposedVersion: '0.1.0',
+      bump: 'minor',
+      contributions: [
+        {
+          sha: fixSha,
+          subject: fix,
+          reasons: [{ kind: 'dependency', path: sharedFile, dependencyPath: [backend, shared] }]
+        },
+        { sha: sourceSha, subject: feature, reasons: appReason(backendFile) }
+      ]
+    },
+    {
+      packageName: frontend,
+      baselineSha: onboardingSha,
+      currentVersion: '0.0.0',
+      proposedVersion: '0.0.1',
+      bump: 'patch',
+      contributions: [
+        {
+          sha: fixSha,
+          subject: fix,
+          reasons: [{ kind: 'dependency', path: sharedFile, dependencyPath: [frontend, shared] }]
+        }
+      ]
+    }
+  ]);
+  const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
+  const grouped = () => groupReleaseChanges({ history, impact: mapReleaseImpact({ cwd, history }) });
+  const inputs = (await grouped()).map(({ changeset }) => changeset);
+  expect(inputs).toEqual([
+    {
+      id: expect.stringMatching(/^release-[a-f0-9]{64}$/),
+      summary: `${fix}\n\n${feature}`,
+      releases: [{ name: backend, type: 'minor' }]
+    },
+    { id: expect.stringMatching(/^release-[a-f0-9]{64}$/), summary: fix, releases: [{ name: frontend, type: 'patch' }] }
+  ]);
+  expect(new Set(inputs.map(({ id }) => id)).size).toBe(2);
+
+  expect((await grouped()).map(({ changeset }) => changeset)).toEqual(inputs);
 });
 
 test('lets a breaking footer win over a feature and fix and retains all contributing commits', async () => {

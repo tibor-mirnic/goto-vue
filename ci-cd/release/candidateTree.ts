@@ -5,10 +5,10 @@ import { dirname, join } from 'node:path';
 import { checkCandidateChangelog, checkChangelogFile } from './candidateChangelogs.ts';
 import { gitIn } from './history.ts';
 import {
+  type AppManifests,
   type Git,
   appChangelogPath,
   checkManifestVersionChange,
-  createManifestReader,
   parseManifest
 } from './manifests.ts';
 import type { AppVersionPlan } from './versions.ts';
@@ -20,9 +20,8 @@ export const readCandidateApps = (
   git: Git,
   sourceSha: string,
   apps: readonly AppVersionPlan[],
-  manifestOptions?: Parameters<typeof parseManifest>[2]
+  source: AppManifests
 ) => {
-  const source = createManifestReader(git, manifestOptions)(sourceSha);
   return apps.map((app) => {
     const entry = source.get(app.packageName);
     if (!entry) throw new Error(`No release app manifest for ${app.packageName} at ${sourceSha}.`);
@@ -144,13 +143,9 @@ export const checkCandidateTree = async (
   cwd: string,
   env: NodeJS.ProcessEnv,
   sourceSha: string,
-  apps: ReturnType<typeof readCandidateApps>,
-  generatedPaths: readonly string[],
+  apps: (ReturnType<typeof readCandidateApps>[number] & { formattedChangelog: Buffer })[],
   manifestOptions?: Parameters<typeof parseManifest>[2]
 ) => {
-  for (const path of generatedPaths) {
-    if (lstatSync(path, { throwIfNoEntry: false })) throw new Error(`Changesets did not consume ${path}.`);
-  }
   const git = gitIn(cwd, env);
   const staged = git(
     'diff',
@@ -165,15 +160,14 @@ export const checkCandidateTree = async (
   if (staged)
     throw new Error(`The candidate must leave the index unchanged. Staged changes: ${JSON.stringify(staged)}.`);
   const files = checkCandidateFiles(cwd, env, sourceSha, apps);
-  for (const { app, path, manifest, changelogPath, previous } of apps) {
+  for (const { app, path, manifest, changelogPath, previous, formattedChangelog } of apps) {
     checkManifestVersionChange(
       path,
       manifest,
       parseManifest(readFileSync(join(cwd, path), 'utf8'), path, manifestOptions),
       app.proposedVersion
     );
-    checkChangelogFile(cwd, changelogPath, true);
-    await checkCandidateChangelog(cwd, env, git, sourceSha, changelogPath, previous, app);
+    await checkCandidateChangelog(cwd, env, changelogPath, previous, app, formattedChangelog);
   }
   return files;
 };

@@ -1,10 +1,8 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import changelog from '@changesets/cli/changelog';
 
-import { releaseChangesetId } from './changesets.ts';
-import type { Git } from './manifests.ts';
-import { runReleaseTool } from './releaseTools.ts';
+import { versionPattern } from './manifests.ts';
+import { formatReleaseFiles } from './releaseTools.ts';
 import type { AppVersionPlan } from './versions.ts';
 
 export const checkChangelogFile = (cwd: string, path: string, expected: boolean) => {
@@ -15,56 +13,64 @@ export const checkChangelogFile = (cwd: string, path: string, expected: boolean)
   }
 };
 
-const bumpTitles = { major: 'Major Changes', minor: 'Minor Changes', patch: 'Patch Changes' };
+export const readCandidateChangelog = (cwd: string, path: string) => {
+  checkChangelogFile(cwd, path, true);
+  return readFileSync(join(cwd, path));
+};
+
+const versionTitle = new RegExp(`^${versionPattern}(?:[-+][0-9a-z.+-]+)?$`, 'i');
+
+const readVersionHeadings = (markdown: string) => {
+  const headings: { version: string; index: number }[] = [];
+  let fence: string | undefined;
+  let inComment = false;
+  for (const { 0: line, index } of markdown.matchAll(/^.+$/gm)) {
+    if (!fence && (inComment || /^ {0,3}<!--/.test(line))) {
+      inComment = !line.includes('-->');
+      continue;
+    }
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker) {
+      const [, delimiter, info] = marker;
+      if (!fence && (delimiter.startsWith('~') || !info.includes('`'))) fence = delimiter;
+      else if (fence && delimiter.startsWith(fence) && !info.trim()) fence = undefined;
+    } else if (!fence && line.startsWith('## ')) {
+      const version = line.slice(3);
+      if (versionTitle.test(version)) headings.push({ version, index });
+    }
+  }
+  return headings;
+};
 
 export const checkCandidateChangelog = async (
   cwd: string,
   env: NodeJS.ProcessEnv,
-  git: Git,
-  sourceSha: string,
   path: string,
   previous: string | undefined,
-  { packageName, proposedVersion, bump, contributions }: AppVersionPlan
+  { packageName, proposedVersion }: AppVersionPlan,
+  formattedChangelog: Buffer
 ) => {
-  // Changesets adds a short SHA when the generated path previously appeared in Git.
-  const id = releaseChangesetId(packageName);
-  const commit = git(
-    '--literal-pathspecs',
-    'log',
-    '--diff-filter=AC',
-    '--follow',
-    '-1',
-    '--format=%H',
-    sourceSha,
-    '--',
-    `.changeset/${id}.md`
-  ).trim();
-  const releaseLine = await changelog.getReleaseLine(
-    {
-      id,
-      commit: commit || undefined,
-      releases: [{ name: packageName, type: bump }],
-      summary: contributions.map(({ subject }) => subject).join('\n\n')
-    },
-    bump,
-    null
-  );
-  const format = (input: string) =>
-    runReleaseTool(cwd, env, 'Vite+ formatter', ['fmt', `--stdin-filepath=${path}`], input);
-  const section = `## ${proposedVersion}\n\n### ${bumpTitles[bump]}\n\n${releaseLine}\n`;
-  const history = previous || `# ${packageName}\n`;
-  const [expected, original] = await Promise.all([format(section), format(history)]);
-
-  const content = readFileSync(join(cwd, path), 'utf8');
-  const parts = `\n${content}`.split(`\n${expected.trimEnd()}\n`);
-  if (parts.length !== 2) {
-    throw new Error(
-      `${path} must contain the planned ${bump} release notes for ${packageName} ${proposedVersion} once.`
-    );
+  const bytes = readCandidateChangelog(cwd, path);
+  const content = bytes.toString('utf8').replaceAll('\r\n', '\n').replace(/\n+$/, '');
+  const headings = readVersionHeadings(content);
+  const [heading, duplicate] = headings.filter(({ version }) => version === proposedVersion);
+  if (!heading || duplicate) {
+    throw new Error(`${path} must contain exactly one entry for ${packageName} ${proposedVersion}.`);
   }
-  const [before, after] = parts;
-  const restored = [before.slice(1).replace(/\n+$/, ''), after.replace(/^\n+|\n+$/g, '')].filter(Boolean).join('\n\n');
-  if (restored !== original.replace(/\n+$/, '') || /^#{1,6}\s+\d+\.\d+/m.test(before)) {
+
+  const formatted = await formatReleaseFiles(cwd, env, [`--stdin-filepath=${path}`], previous || `# ${packageName}\n`);
+  const original = formatted.replaceAll('\r\n', '\n');
+  // Changesets inserts before the first version heading, or after the first line in an unversioned changelog.
+  const olderHeading = original.match(/^#{1,6}[ \t]+\d+\.\d+/m);
+  const insertion = olderHeading?.index ?? original.split('\n', 1)[0].length;
+  const preamble = original.slice(0, insertion).replace(/\n+$/, '');
+  const history = original.slice(insertion).replace(/^\n+|\n+$/g, '');
+  const before = content.slice(0, heading.index).replace(/\n+$/, '');
+  const historyStart = content.length - history.length;
+  if (before !== preamble || (history && (historyStart <= heading.index || !content.endsWith(`\n\n${history}`)))) {
     throw new Error(`${path} must preserve its existing content and place the new entry before older versions.`);
   }
+  const unplanned = headings.find(({ index }) => index > heading.index && index < historyStart);
+  if (unplanned) throw new Error(`${path} contains an unplanned version entry ${unplanned.version}.`);
+  if (!bytes.equals(formattedChangelog)) throw new Error(`${path} changed after changelog formatting.`);
 };

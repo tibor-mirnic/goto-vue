@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { formatReleaseTagAnnotation } from './evidence.ts';
+import { formatHotfixTagAnnotation, formatReleaseTagAnnotation } from './evidence.ts';
 import { requireSha } from './history.ts';
 import type { HotfixSelectionOptions, HotfixVersionPlan } from './hotfixPlan.ts';
 import { candidateTagRegistry, publishMissingImageTag, verifyImageTagDigest } from './imageRegistry.ts';
@@ -12,23 +12,33 @@ import { type PublicationRelease, openPublicationRemote } from './publicationRem
 
 type Options = Parameters<typeof openPublicationRemote>[0] & {
   activeBranches?: HotfixSelectionOptions['activeBranches'];
+  // The runner holds its ownership lock across the read and push.
+  readCurrentHotfixOwners?: () => HotfixSelectionOptions['activeBranches'];
 };
 type Release = Omit<PublicationRelease, 'hotfix'> & { hotfix?: HotfixVersionPlan };
 
-const checkHotfixBinding = ({ hotfix, sourceSha, candidateSha, gitTags }: Release, options: Options) => {
-  if (!hotfix) return;
-  const { packageName, targetVersion, branchRef } = hotfix;
-  if (!branchRef.startsWith('refs/heads/') || branchRef === 'refs/heads/main') {
-    throw new Error('Hotfix publication requires a separate branch from main under refs/heads/.');
-  }
-  const owners = options.activeBranches?.filter(
+const checkHotfixOwner = (
+  { packageName, targetVersion, branchRef }: HotfixVersionPlan,
+  activeBranches: Options['activeBranches'],
+  current = false
+) => {
+  const owners = activeBranches?.filter(
     (line) => line.packageName === packageName && line.targetVersion === targetVersion
   );
   if (owners?.length !== 1 || owners[0].branchRef !== branchRef) {
     throw new Error(
-      `Hotfix publication requires ${branchRef} to be the only active branch for ${packageName} ${targetVersion}.`
+      `Hotfix publication requires ${branchRef} to be the only ${current ? 'current ' : ''}active branch for ${packageName} ${targetVersion}.`
     );
   }
+};
+
+const checkHotfixBinding = ({ hotfix, sourceSha, candidateSha, gitTags }: Release, options: Options) => {
+  if (!hotfix) return;
+  const { branchRef } = hotfix;
+  if (!branchRef.startsWith('refs/heads/') || branchRef === 'refs/heads/main') {
+    throw new Error('Hotfix publication requires a separate branch from main under refs/heads/.');
+  }
+  checkHotfixOwner(hotfix, options.activeBranches);
   if (
     hotfix.status !== 'release' ||
     hotfix.sourceSha !== sourceSha ||
@@ -90,14 +100,14 @@ fi
 const writeTagUpdates = (
   git: Git,
   directory: string,
-  { candidateSha, gitTags, images }: PublicationRelease,
+  { candidateSha, gitTags, hotfix, images }: PublicationRelease,
   tagger: string
 ): RefUpdate[] => {
   const file = join(directory, 'tag');
   return gitTags.map((name, index) => {
     const ref = `refs/tags/${name}`;
     git('check-ref-format', ref);
-    const annotation = formatReleaseTagAnnotation(images[index]);
+    const annotation = hotfix ? formatHotfixTagAnnotation(images[index]) : formatReleaseTagAnnotation(images[index]);
     // Derive a reproducible tag object directly from the verified candidate without writing a local tag ref.
     writeFileSync(file, `object ${candidateSha}\ntype commit\ntag ${name}\ntagger ${tagger}\n\n${annotation}\n`);
     return {
@@ -108,26 +118,46 @@ const writeTagUpdates = (
   });
 };
 
-export const publishRelease = (release: Release, options: Options) => {
+const preparePublication = (release: Release, options: Options) => {
   const { sourceSha, candidateSha, gitTags, images } = release;
   if (gitTags.length === 0 || gitTags.length !== images.length || new Set(gitTags).size !== gitTags.length) {
     throw new Error('Publication requires one distinct planned tag for each verified image.');
   }
   checkHotfixBinding(release, options);
-  const { git, address, remote, pushUrl, withTransportEnvironment, inspect } = openPublicationRemote(options);
-  const tagger = readCandidateTagger(git, sourceSha, candidateSha);
-  const existing = inspect(release);
+  const transport = openPublicationRemote(options);
+  const tagger = readCandidateTagger(transport.git, sourceSha, candidateSha);
+  const existing = transport.inspect(release);
   if (existing.status === 'completed') return { ...existing, status: 'completed' as const };
   if (existing.status === 'stale') {
     throw new Error(
       `Remote ${existing.branchRef} moved from ${sourceSha} to ${existing.branchSha}. Replan the release.`
     );
   }
+  return {
+    status: 'fresh' as const,
+    push: () => {
+      if (release.hotfix) {
+        if (!options.readCurrentHotfixOwners) {
+          throw new Error('Fresh hotfix publication requires current protected ownership from --hotfix-owners.');
+        }
+        checkHotfixOwner(release.hotfix, options.readCurrentHotfixOwners(), true);
+      }
+      return pushRelease(release, existing.branchRef, tagger, transport);
+    }
+  };
+};
 
+const pushRelease = (
+  release: Release,
+  branchRef: string,
+  tagger: string,
+  { git, address, remote, pushUrl, withTransportEnvironment, inspect }: ReturnType<typeof openPublicationRemote>
+) => {
+  const { sourceSha, candidateSha } = release;
   const directory = mkdtempSync(join(tmpdir(), 'goto-publication-push-'));
   try {
     const updates = [
-      { ref: existing.branchRef, oldSha: sourceSha, newSha: candidateSha },
+      { ref: branchRef, oldSha: sourceSha, newSha: candidateSha },
       ...writeTagUpdates(git, directory, release, tagger)
     ];
     preparePushGuard(directory, updates);
@@ -183,9 +213,26 @@ export const publishRelease = (release: Release, options: Options) => {
   }
 };
 
-type ReleaseWithAliasesOptions = Parameters<typeof verifyPublicationInputs>[2] & Pick<Options, 'remote'>;
+export const publishRelease = (release: Release, options: Options) => {
+  const publication = preparePublication(release, options);
+  return publication.status === 'fresh' ? publication.push() : publication;
+};
+
+type ReleaseWithAliasesOptions = Parameters<typeof verifyPublicationInputs>[2] &
+  Pick<Options, 'remote' | 'readCurrentHotfixOwners'>;
 type Stage = 'publication inputs' | 'Git publication' | 'image version aliases' | 'final published image verification';
 type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
+
+const resolveVersionAlias = async (
+  { repository, version, digest }: { repository: string; version: string; digest: string },
+  digestDescription: string
+) => {
+  const observed = await candidateTagRegistry.resolve(repository, version);
+  if (observed !== undefined && observed !== digest) {
+    throw new Error(`The existing tag digest ${observed} conflicts with ${digestDescription} ${digest}.`);
+  }
+  return observed;
+};
 
 // Require immutable version tags or an authorized writer that serializes each alias across attempts.
 export const publishReleaseWithAliases = async (
@@ -212,19 +259,35 @@ export const publishReleaseWithAliases = async (
   const names = images.map(({ packageName }) => packageName);
   report?.('Completed', 'publication inputs', names);
 
-  const { cwd, remote, hotfix } = options;
+  const { cwd, remote, hotfix, readCurrentHotfixOwners } = options;
   report?.('Starting', 'Git publication', names);
-  publishRelease(release, { cwd, remote, activeBranches: hotfix?.activeBranches });
+  const publication = preparePublication(release, {
+    cwd,
+    remote,
+    activeBranches: hotfix?.activeBranches,
+    readCurrentHotfixOwners
+  });
+  if (publication.status === 'fresh') {
+    for (const image of images) {
+      try {
+        await resolveVersionAlias(image, 'the verified digest');
+      } catch (error) {
+        throw new Error(`Could not preflight image version alias ${image.versionAlias}. ${String(error)}`, {
+          cause: error
+        });
+      }
+    }
+    publication.push();
+  }
   report?.('Completed', 'Git publication', names);
 
   report?.('Starting', 'image version aliases', names);
-  for (const { repository, version, digest, versionAlias } of images) {
+  for (const image of images) {
+    const { repository, version, digest, versionAlias } = image;
     try {
-      const observed = await candidateTagRegistry.resolve(repository, version);
+      const observed = await resolveVersionAlias(image, "Git's verified digest");
       if (observed === undefined) {
         await publishMissingImageTag(candidateTagRegistry, { repository, tag: version, digest });
-      } else if (observed !== digest) {
-        throw new Error(`The existing tag digest ${observed} conflicts with Git's verified digest ${digest}.`);
       }
     } catch (error) {
       throw new Error(`Could not publish image version alias ${versionAlias}. ${String(error)}`, { cause: error });

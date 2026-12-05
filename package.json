@@ -32,13 +32,17 @@
     "domain-palette-ssr:storybook:build": "vp run @goto/domain-palette-ssr#build-storybook"
   },
   "devDependencies": {
+    "@changesets/apply-release-plan": "catalog:",
     "@changesets/assemble-release-plan": "catalog:",
     "@changesets/cli": "catalog:",
     "@changesets/config": "catalog:",
+    "@changesets/read": "catalog:",
     "@commitlint/cli": "catalog:",
     "@commitlint/config-conventional": "catalog:",
     "@commitlint/load": "catalog:",
     "@commitlint/parse": "catalog:",
+    "@e2b/dockerfile-utils": "catalog:",
+    "@manypkg/get-packages": "catalog:",
     "@storybook/addon-docs": "catalog:",
     "@storybook/vue3-vite": "catalog:",
     "@types/js-yaml": "catalog:",

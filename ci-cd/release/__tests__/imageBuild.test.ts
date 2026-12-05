@@ -2,9 +2,12 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -29,20 +32,33 @@ let cwd: string;
 let buildLog: string;
 
 const git = (...args: string[]) =>
-  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], {
-    cwd,
-    encoding: 'utf8',
-    env: gitEnvironment
-  }).trim();
+  execFileSync(
+    'git',
+    ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'core.safecrlf=false', ...args],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: gitEnvironment
+    }
+  ).trim();
 
-const write = (path: string, content: string) => {
+const write = (path: string, content: string | Buffer) => {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
 };
 
-const prepare = ({ missingDockerfile = false, escapingDockerfile = false } = {}) => {
+const prepare = ({
+  missingDockerfile = false,
+  escapingDockerfile = false,
+  files = {}
+}: { missingDockerfile?: boolean; escapingDockerfile?: boolean; files?: Record<string, string | Buffer> } = {}) => {
   write(join(cwd, '.gitignore'), 'dist/\n');
   write(join(cwd, 'packages/shared/source.txt'), 'shared source\n');
+  const script = join(cwd, 'packages/shared/build.sh');
+  write(script, '#!/bin/sh\nprintf "%s\\n" "$Format:%H$"\n');
+  chmodSync(script, 0o755);
+  symlinkSync('build.sh', join(cwd, 'packages/shared/build-link'));
+  for (const [path, contents] of Object.entries(files)) write(join(cwd, path), contents);
   for (const { packageName, directory } of apps) {
     write(join(cwd, directory, 'package.json'), JSON.stringify({ name: packageName, version: '0.0.0' }));
   }
@@ -53,6 +69,8 @@ const prepare = ({ missingDockerfile = false, escapingDockerfile = false } = {})
     symlinkSync(join(fixture, 'host-Dockerfile'), join(cwd, 'apps/service/Dockerfile'));
   }
   git('add', '.');
+  const fixturePaths = Object.keys(files);
+  if (fixturePaths.length) git('add', '--force', '--', ...fixturePaths);
   git('commit', '-qm', 'build: establish the source');
   const sourceSha = git('rev-parse', 'HEAD');
   for (const { packageName, directory, version } of apps) {
@@ -134,6 +152,9 @@ const reads = () =>
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
+
+const readBlob = (sha: string, path: string) =>
+  execFileSync('git', ['cat-file', 'blob', `${sha}:${path}`], { cwd, env: gitEnvironment });
 
 beforeEach(() => {
   fixture = realpathSync(mkdtempSync(join(tmpdir(), 'release-image-build-')));
@@ -239,11 +260,97 @@ test('rejects a temporary directory inside the candidate before writing the arch
   expect(existsSync(buildLog)).toBe(false);
 });
 
-test('rejects an archive that would omit a tracked shared input through Git attributes', async () => {
-  const handoff = prepare();
-  write(join(cwd, '.git/info/attributes'), 'packages/shared export-ignore\n');
-  await expect(build(handoff)).rejects.toThrow(/export-ignore.*packages\/shared/);
+test('materializes the same committed files, bytes and modes with runner-local line endings', async () => {
+  const handoff = prepare({ files: { 'packages/shared/settings.txt': 'settings\n' } });
+  const script = 'packages/shared/build.sh';
+  const link = 'packages/shared/build-link';
+  const snapshots: unknown[] = [];
+  const onBuilt = vi.fn(() => {
+    const { context } = reads().at(-1);
+    snapshots.push({
+      files: readdirSync(context, { encoding: 'utf8', recursive: true }).sort((left, right) =>
+        left.localeCompare(right)
+      ),
+      script: readFileSync(join(context, script)),
+      scriptMode: lstatSync(join(context, script)).mode & 0o777,
+      link: readlinkSync(join(context, link))
+    });
+  });
+
+  const expected = {
+    files: git('ls-tree', '--full-tree', '-r', '-t', '--name-only', '-z', handoff.candidateSha)
+      .split('\0')
+      .slice(0, -1)
+      .sort((left, right) => left.localeCompare(right)),
+    script: readBlob(handoff.candidateSha, script),
+    scriptMode: 0o755,
+    link: 'build.sh'
+  };
+  await build(handoff, onBuilt);
+  expect(snapshots.splice(0)).toEqual([expected, expected]);
+
+  write(join(cwd, '.git/info/attributes'), `${script} text eol=crlf\n`);
+  await build(handoff, onBuilt);
+  expect(snapshots.splice(0)).toEqual([expected, expected]);
+
+  const xdg = join(fixture, 'xdg');
+  vi.stubEnv('XDG_CONFIG_HOME', xdg);
+  write(join(xdg, 'git/attributes'), 'packages/shared/settings.txt export-ignore\n');
+  write(join(cwd, '.git/info/attributes'), `${script} text eol=crlf export-subst\n`);
+  await build(handoff, onBuilt);
+  expect(snapshots).toEqual([expected, expected]);
+});
+
+test('uses the committed bytes for files with checkout conversions in the candidate', async () => {
+  const script = 'packages/shared/build.sh';
+  const encoded = 'packages/shared/encoded.txt';
+  const handoff = prepare({
+    files: {
+      '.gitattributes': `${script} text eol=crlf ident\n${encoded} working-tree-encoding=UTF-16LE\n`,
+      [script]: '#!/bin/sh\n# $Id$\n',
+      [encoded]: Buffer.from('encoded source\n', 'utf16le')
+    }
+  });
+
+  const onBuilt = vi.fn(() => {
+    const { context } = reads().at(-1);
+    expect(readFileSync(join(context, script))).toEqual(readBlob(handoff.candidateSha, script));
+    expect(readFileSync(join(context, encoded))).toEqual(Buffer.from('encoded source\n'));
+  });
+  await build(handoff, onBuilt);
+  expect(onBuilt).toHaveBeenCalledTimes(2);
+});
+
+test('materializes tracked dot-underscore files as regular build inputs', async () => {
+  const path = 'packages/shared/._build.sh';
+  const handoff = prepare({ files: { [path]: 'ordinary tracked bytes\n' } });
+  const onBuilt = vi.fn(() => {
+    const { context } = reads().at(-1);
+    expect(readFileSync(join(context, path))).toEqual(readBlob(handoff.candidateSha, path));
+  });
+
+  await build(handoff, onBuilt);
+  expect(onBuilt).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  ['packages/shared/', 'export-ignore'],
+  ['packages/shared/build.sh', 'export-subst']
+])('rejects a committed archive rule on %s that applies %s', async (path, attribute) => {
+  const handoff = prepare({ files: { '.gitattributes': `${path} ${attribute}\n` } });
+  write(join(cwd, '.git/info/attributes'), `${path} -${attribute}\n`);
+  await expect(build(handoff)).rejects.toThrow(
+    `A full candidate archive cannot apply ${attribute} to ${JSON.stringify(path)}.`
+  );
   expect(existsSync(buildLog)).toBe(false);
+});
+
+test('matches committed archive rules against paths with exact case', async () => {
+  const handoff = prepare({ files: { '.gitattributes': 'packages/shared/BUILD.SH export-ignore\n' } });
+  const onBuilt = vi.fn();
+
+  await build(handoff, onBuilt);
+  expect(onBuilt).toHaveBeenCalledTimes(2);
 });
 
 test('returns no release without a checkout, registry or Docker', async () => {

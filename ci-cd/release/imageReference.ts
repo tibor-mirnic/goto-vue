@@ -14,7 +14,8 @@ export const isImageDigest = (value: unknown): value is string =>
 
 export const isImageRegistryHost = (host: string) => {
   const match = registry.exec(host);
-  if (!match || (host !== 'localhost' && !/[.:A-Z]/.test(host))) return false;
+  // Buildx and Crane both recognize localhost and registry hosts containing a dot or colon.
+  if (!match || (host !== 'localhost' && !/[.:]/.test(host))) return false;
   const [, ipv6, port] = match;
   return (ipv6 === undefined || isIPv6(ipv6)) && (port === undefined || (Number(port) >= 1 && Number(port) <= 65535));
 };

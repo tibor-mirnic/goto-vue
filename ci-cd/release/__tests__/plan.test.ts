@@ -1,21 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
-import * as release from '../../release.ts';
+import type { ReleasePlan } from '../../release.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const backend = '@sample/backend';
@@ -95,8 +85,7 @@ const noReleaseApp = (packageName: string, baselineSha: string, currentVersion: 
   contributions: []
 });
 
-const candidateFixture = () => {
-  write('package.json', JSON.stringify({ name: 'sample-workspace', private: true }));
+const configureCandidateFixture = () => {
   write('.gitignore', 'node_modules/\n');
   write('.changeset/README.md', 'Release notes live here.\n');
   write(
@@ -115,15 +104,20 @@ const candidateFixture = () => {
     mkdirSync(dirname(target), { recursive: true });
     symlinkSync(join(root, 'node_modules', dependency), target, 'dir');
   }
+  git('tag', 'onboarding', onboardingSha);
+};
+
+const candidateFixture = () => {
+  configureCandidateFixture();
   write(backendFile, 'validate incoming jobs');
   write('apps/front-office/src/index.ts', 'list pending jobs');
-  git('tag', 'onboarding', onboardingSha);
   return commit('feat: show job status');
 };
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'release-plan-'));
   git('init', '-qb', 'main');
+  write('package.json', JSON.stringify({ name: 'sample-workspace', private: true }));
   write('pnpm-workspace.yaml', 'packages: [apps/*, packages/*]\n');
   manifest(backendManifest, backend);
   manifest(frontendManifest, frontend, '0.0.0', { [shared]: 'workspace:*' });
@@ -339,68 +333,129 @@ test('produces no candidate when Git stages different bytes than Changesets prod
   expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
 }, 10_000);
 
-test('writes deterministic Changesets input per affected package in the preparation checkout', async () => {
-  manifest(backendManifest, backend, '0.0.0', { [shared]: 'workspace:*' });
-  const baselineSha = commit('build: share the status input');
-  write(sharedFile, 'correct the shared job status');
-  const sharedFix = 'fix: correct the shared job status';
-  commit(sharedFix);
-  write(backendFile, 'add job retries');
-  const backendFeature = 'feat: add job retries';
-  const sourceSha = commit(backendFeature);
-  const plan = await release.createReleasePlan({ cwd, sourceSha, onboardingSha: baselineSha });
+const configureChangelog = (source: string) => {
+  const configPath = '.changeset/config.json';
+  const config = JSON.parse(readFileSync(join(cwd, configPath), 'utf8'));
+  write(configPath, JSON.stringify({ ...config, changelog: './fixture-changelog.mjs' }));
+  write('.changeset/fixture-changelog.mjs', source);
+  return commit('build: configure the fixture changelog formatter');
+};
 
-  const preparationDir = mkdtempSync(join(tmpdir(), 'release-inputs-'));
-  try {
-    const changesetDir = join(preparationDir, '.changeset');
-    mkdirSync(changesetDir);
-    release.writeReleaseChangesets({ plan, preparationDir });
+test('uses the configured changelog formatter in the checkout and keeps its logging out of the release JSON', () => {
+  candidateFixture();
+  const example = '```markdown\n## 0.1.0\n```';
+  const comment = '<!--\n## 0.1.0\n-->';
+  const sourceSha = configureChangelog(
+    `import changelog from '@changesets/cli/changelog';
+if (process.cwd() !== ${JSON.stringify(realpathSync(cwd))}) throw new Error('Unexpected formatter cwd');
+process.stdout.write('Fixture changelog output\\n');
+export default {
+  ...changelog,
+  getReleaseLine: async (...args) =>
+    '#### Fixture details\\n\\n' + (await changelog.getReleaseLine(...args)).replace('- ', '- Fixture: ') +
+    '\\n\\n' + ${JSON.stringify(example)} + '\\n\\n' + ${JSON.stringify(comment)}
+};
+`
+  );
 
-    expect(
-      Object.fromEntries(
-        readdirSync(changesetDir).map((file) => [file, readFileSync(join(changesetDir, file), 'utf8')])
-      )
-    ).toEqual({
-      'release-%40sample%2Fbackend.md': `---\n"${backend}": minor\n---\n\n${sharedFix}\n\n${backendFeature}\n`,
-      'release-%40sample%2Ffrontend.md': `---\n"${frontend}": patch\n---\n\n${sharedFix}\n`
-    });
-    expect(() => release.writeReleaseChangesets({ plan, preparationDir })).not.toThrow();
-    expect(existsSync(join(cwd, '.changeset'))).toBe(false);
-  } finally {
-    rmSync(preparationDir, { recursive: true, force: true });
+  const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
+
+  const { candidateSha, apps } = readPlan(result);
+  expect(result.stdout).not.toContain('Fixture changelog output');
+  for (const { directory, version } of apps) {
+    const changelog = git('show', `${candidateSha}:${directory}/CHANGELOG.md`);
+    expect(changelog).toContain(`## ${version}\n\n### Minor Changes\n\n#### Fixture details`);
+    expect(changelog).toContain('- Fixture: feat: show job status');
+    expect(changelog).toContain(example);
+    expect(changelog).toContain(comment);
   }
-});
+}, 10_000);
 
-test('preserves existing Changesets input and writes nothing when a later file conflicts', async () => {
-  write('.dockerignore', '*.tmp\n');
-  const sourceSha = commit('build: exclude temporary files');
-  const plan = await release.createReleasePlan({ cwd, sourceSha, onboardingSha });
+test('rejects an unplanned version entry from the configured changelog formatter', () => {
+  write('apps/queue-runner/CHANGELOG.md', '# Queue runner\n\n## 0.0.0\n\n- Record pending jobs\n');
+  candidateFixture();
+  const sourceSha = configureChangelog(
+    `export default {
+  getReleaseLine: () => '- Release note\\n\\n## 1.5.0\\n\\n- Unplanned version note',
+  getDependencyReleaseLine: () => ''
+};`
+  );
 
-  const preparationDir = mkdtempSync(join(tmpdir(), 'release-inputs-'));
-  try {
-    const changesetDir = join(preparationDir, '.changeset');
-    const conflictingFile = 'release-%40sample%2Ffrontend.md';
-    const existing = `---\n"${frontend}": minor\n---\n\nfeat: show job counts\n`;
-    mkdirSync(changesetDir);
-    writeFileSync(join(changesetDir, conflictingFile), existing);
+  const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
 
-    expect(() => release.writeReleaseChangesets({ plan, preparationDir })).toThrow(conflictingFile);
-    expect(readdirSync(changesetDir)).toEqual([conflictingFile]);
-    expect(readFileSync(join(changesetDir, conflictingFile), 'utf8')).toBe(existing);
-  } finally {
-    rmSync(preparationDir, { recursive: true, force: true });
-  }
-});
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toContain('apps/queue-runner/CHANGELOG.md contains an unplanned version entry 1.5.0.');
+  expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+}, 10_000);
 
-test('writes no Changesets input when the plan has no release', async () => {
-  const plan = await release.createReleasePlan({ cwd, sourceSha: onboardingSha, onboardingSha });
+test('produces the same candidate on retry when the configured formatter uses Changesets IDs', () => {
+  candidateFixture();
+  const sourceSha = configureChangelog(
+    `export default {
+  getReleaseLine: ({ id, summary }) => '- ' + id + ': ' + summary,
+  getDependencyReleaseLine: () => ''
+};`
+  );
+  const args = ['--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha];
+  const candidate = readPlan(run(...args));
+  expect(git('show', `${candidate.candidateSha}:apps/queue-runner/CHANGELOG.md`)).toMatch(
+    /- release-\S+: feat: show job status/
+  );
 
-  release.writeReleaseChangesets({ plan, preparationDir: cwd });
+  git('checkout', '--detach', sourceSha);
+  git('branch', '-f', 'main', sourceSha);
+  expect(readPlan(run(...args, '--source-ref', 'refs/heads/main'))).toEqual(candidate);
+}, 10_000);
 
-  expect(existsSync(join(cwd, '.changeset'))).toBe(false);
-});
+test('rejects and preserves an input created at a generated Changesets path during rendering', () => {
+  candidateFixture();
+  const content = `---\n${JSON.stringify(backend)}: patch\n---\n\nPreserve this input.\n`;
+  const sourceSha = configureChangelog(
+    `import { writeFileSync } from 'node:fs';
+export default {
+  getReleaseLine: ({ id, releases, summary }) => {
+    if (releases.some(({ name }) => name === ${JSON.stringify(backend)})) {
+      const path = '.changeset/' + id + '.md';
+      writeFileSync('node_modules/input-location', path);
+      writeFileSync(path, ${JSON.stringify(content)}, { flag: 'wx' });
+    }
+    return '- ' + summary;
+  },
+  getDependencyReleaseLine: () => ''
+};`
+  );
 
-test('counts a squash once, recognizes the exact planned release and plans a later user fix', () => {
+  const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
+
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toContain('The checkout contains unexpected Changesets input: release-');
+  expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+  const path = readFileSync(join(cwd, 'node_modules/input-location'), 'utf8');
+  expect(readFileSync(join(cwd, path), 'utf8')).toBe(content);
+}, 10_000);
+
+test('keeps the stock dependency notes for two released private apps linked by workspace:*', () => {
+  manifest(frontendManifest, frontend, '0.0.0', { [shared]: 'workspace:*', [backend]: 'workspace:*' });
+  const oldEntry = '## 0.0.0\n\n- Record pending jobs\n';
+  write('apps/front-office/CHANGELOG.md', `# Front office\n\n${oldEntry}`);
+  const sourceSha = candidateFixture();
+
+  const result = run('--prepare', '--onboarding-sha', onboardingSha, '--source-sha', sourceSha);
+
+  const { candidateSha } = readPlan(result);
+  expect(gitOutput('show', `${candidateSha}:apps/queue-runner/CHANGELOG.md`)).toBe(
+    `# ${backend}\n\n## 0.1.0\n\n### Minor Changes\n\n- feat: show job status\n`
+  );
+  expect(gitOutput('show', `${candidateSha}:apps/front-office/CHANGELOG.md`)).toBe(
+    '# Front office\n\n## 0.1.0\n\n### Minor Changes\n\n- feat: show job status\n\n' +
+      `### Patch Changes\n\n- Updated dependencies\n  - ${backend}@0.1.0\n\n${oldEntry}`
+  );
+}, 10_000);
+
+test('counts a squash once, prepares its grouped notes and plans a later user fix', () => {
+  configureCandidateFixture();
   git('switch', '-qc', 'feature');
   write(backendFile, 'first jobs draft');
   commit('refactor: sketch the job handler');
@@ -412,15 +467,37 @@ test('counts a squash once, recognizes the exact planned release and plans a lat
   const subject = 'feat: show job information';
   const squashSha = commit(subject);
 
-  const proposal = readPlan(run('--onboarding-sha', onboardingSha));
+  expect(git('ls-tree', '-r', '--name-only', squashSha, '--', '.changeset')).toBe(
+    '.changeset/README.md\n.changeset/config.json'
+  );
+  const args = ['--onboarding-sha', onboardingSha];
+  const proposal: ReleasePlan = readPlan(run(...args));
   expect(proposal.sourceSha).toBe(squashSha);
-  for (const app of proposal.apps) {
-    expect(app.contributions).toEqual([expect.objectContaining({ sha: squashSha, subject })]);
+  expect(proposal.apps.map(({ packageName, contributions }) => ({ packageName, contributions }))).toEqual([
+    {
+      packageName: backend,
+      contributions: [{ sha: squashSha, subject, reasons: [{ kind: 'app', path: backendFile }] }]
+    },
+    {
+      packageName: frontend,
+      contributions: [
+        {
+          sha: squashSha,
+          subject,
+          reasons: [{ kind: 'dependency', path: sharedFile, dependencyPath: [frontend, shared] }]
+        }
+      ]
+    }
+  ]);
+  const { candidateSha: releaseSha, apps, gitTags, releaseCommitMessage } = readPlan(run('--prepare', ...args));
+  expect(releaseCommitMessage).toBe(proposal.releaseCommitMessage);
+  expect(gitTags).toEqual(proposal.gitTags);
+  for (const { packageName, directory, version } of apps) {
+    expect(gitOutput('show', `${releaseSha}:${directory}/CHANGELOG.md`)).toBe(
+      `# ${packageName}\n\n## ${version}\n\n### Minor Changes\n\n- ${subject}\n`
+    );
   }
-  manifest(backendManifest, backend, '0.1.0');
-  manifest(frontendManifest, frontend, '0.1.0', { [shared]: 'workspace:*' });
-  const releaseSha = commit(proposal.releaseCommitMessage);
-  for (const tag of proposal.gitTags) {
+  for (const tag of gitTags) {
     git('tag', '-am', `Image: registry.example.test/team/image@sha256:${'a'.repeat(64)}`, tag);
   }
 
@@ -454,6 +531,59 @@ test('counts a squash once, recognizes the exact planned release and plans a lat
     releaseCommitMessage: `chore: release 1 app\n\n${backend}:v0.1.1`,
     gitTags: [`${backend}-0.1.1`]
   });
+}, 10_000);
+
+test('rejects manual version drift from a verified release at HEAD and at a pinned source', () => {
+  manifest(backendManifest, backend, '1.0.0');
+  commit(`chore: release ${backend}:v1.0.0`);
+  git('tag', '-am', `Image: registry.example.test/team/image@sha256:${'a'.repeat(64)}`, `${backend}-1.0.0`);
+
+  manifest(backendManifest, backend, '2.0.0');
+  write(backendFile, 'correct jobs logic');
+  const sourceSha = commit('fix: correct job information');
+
+  const snapshot = () => ({
+    refs: git('show-ref'),
+    head: git('rev-parse', 'HEAD'),
+    index: readFileSync(join(cwd, '.git/index')),
+    status: git('--no-optional-locks', 'status', '--porcelain=v1'),
+    manifest: readFileSync(join(cwd, backendManifest))
+  });
+  const expectRejected = (...args: string[]) => {
+    const before = snapshot();
+    const result = run('--onboarding-sha', onboardingSha, ...args);
+    expect(result.status, result.stdout).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/apps\/queue-runner\/package\.json.*1\.0\.0.*2\.0\.0/);
+    expect(result.stderr).toContain('Release planning failed during release history');
+    expect(snapshot()).toEqual(before);
+  };
+
+  expectRejected();
+  manifest(backendManifest, backend, '1.0.0');
+  expect(commit('fix: restore the release version')).not.toBe(sourceSha);
+  expectRejected('--source-sha', sourceSha);
+});
+
+test('plans a newly introduced app from its initial manifest version', () => {
+  const newApp = '@sample/notification-worker';
+  manifest('apps/notification-worker/package.json', newApp, '1.4.0');
+  const subject = 'feat: add a notification worker';
+  const sourceSha = commit(subject);
+
+  const plan = readPlan(run('--onboarding-sha', onboardingSha, '--source-sha', sourceSha));
+
+  expect(plan.apps).toContainEqual(
+    expect.objectContaining({
+      packageName: newApp,
+      baselineSha: onboardingSha,
+      currentVersion: '1.4.0',
+      proposedVersion: '1.5.0',
+      bump: 'minor',
+      contributions: [expect.objectContaining({ sha: sourceSha, subject })]
+    })
+  );
+  expect(plan.gitTags).toEqual([`${newApp}-1.5.0`]);
 });
 
 test('preserves refs, the index and a dirty checkout on a no-release preview', () => {
@@ -534,7 +664,8 @@ test.each([
   const untagged = preview();
   expect(untagged.status, untagged.stderr).toBe(1);
   expect(untagged.stderr).toContain(
-    `Commit ${sourceSha} affects ${backend}: release title requires verified release evidence`
+    `${backendManifest} at source SHA ${sourceSha} must declare its baseline version 0.0.0. Found 0.0.1.`
   );
+  expect(untagged.stderr).toContain('fetch all tags and verify publication');
   expect(untagged.stdout).not.toContain('"sourceSha"');
 });

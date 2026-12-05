@@ -214,20 +214,22 @@ const rehearse = async (registry: string, builder: string, evidence: string, fix
 const { values } = parseArgs({
   options: {
     scenario: { type: 'string', default: 'images' },
+    revision: { type: 'string' },
     registry: { type: 'string' },
     builder: { type: 'string' },
     'evidence-dir': { type: 'string' }
   }
 });
-const { scenario, registry, builder, 'evidence-dir': evidenceDir } = values;
+const { scenario, revision, registry, builder, 'evidence-dir': evidenceDir } = values;
 assert(
   registry && /^127\.0\.0\.1:\d{1,5}$/.test(registry) && builder && evidenceDir,
   'Use --registry 127.0.0.1:<port> --builder <name> --evidence-dir <empty directory>.'
 );
 assert(
-  ['images', 'stable', 'hotfix', 'delivery'].includes(scenario),
-  'Use --scenario images, stable, hotfix or delivery.'
+  ['images', 'stable', 'hotfix', 'delivery', 'smoke'].includes(scenario),
+  'Use --scenario images, stable, hotfix, delivery or smoke.'
 );
+assert(revision === undefined || scenario === 'smoke', '--revision requires --scenario smoke.');
 const evidence = realpathSync(evidenceDir);
 assert.deepEqual(readdirSync(evidence), [], 'The evidence directory must be empty.');
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'goto-release-rehearsal-')));
@@ -238,6 +240,9 @@ try {
   } else if (scenario === 'hotfix' || scenario === 'delivery') {
     const { rehearseHotfix } = await import('./hotfix.ts');
     await rehearseHotfix(registry, builder, evidence, fixture, scenario === 'delivery');
+  } else if (scenario === 'smoke') {
+    const { rehearseSmoke } = await import('./smoke.ts');
+    await rehearseSmoke(registry, builder, evidence, fixture, revision);
   } else {
     await rehearse(registry, builder, evidence, fixture);
   }

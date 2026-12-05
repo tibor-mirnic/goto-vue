@@ -147,9 +147,8 @@ export const readReleaseHistory = ({ cwd, sourceSha, onboardingSha }: ReleaseHis
   const readManifests = createManifestReader(git);
   const sourceManifests = readManifests(sourceSha);
   const manifestsAt = (sha: string) => (sha === sourceSha ? sourceManifests : readManifests(sha));
-  const packageNames = Array.from(sourceManifests.keys());
   const { latest: baselines, releaseShas } = findReleases(git, history, manifestsAt);
-  const unreleasedApps = packageNames.filter((name) => !baselines.has(name));
+  const unreleasedApps = Array.from(sourceManifests.keys()).filter((name) => !baselines.has(name));
   if (onboardingSha === undefined && unreleasedApps.length > 0) {
     throw new Error(
       `Supply an explicit onboarding SHA for apps without a first-parent release at ${sourceSha}: ${unreleasedApps.join(', ')}.`
@@ -164,10 +163,18 @@ export const readReleaseHistory = ({ cwd, sourceSha, onboardingSha }: ReleaseHis
     if (unreleasedApps.length > 0) addOnboardingBaselines(git, history, index, unreleasedApps, manifestsAt, baselines);
   }
 
-  const appHistory = packageNames.map((packageName): [string, AppHistory] => {
+  const appHistory = Array.from(sourceManifests, ([packageName, { path, manifest }]): [string, AppHistory] => {
     const baseline = baselines.get(packageName);
-    if (!baseline) throw new Error(`Could not establish the first-parent baseline for ${packageName} at ${sourceSha}.`);
+    if (!baseline) {
+      throw new Error(`Could not establish the first-parent baseline for ${packageName} at ${sourceSha}.`);
+    }
     const { index, currentVersion } = baseline;
+    if (manifest.version !== currentVersion) {
+      throw new Error(
+        `${path} at source SHA ${sourceSha} must declare its baseline version ${currentVersion}. Found ${manifest.version}. ` +
+          'If this version was released, fetch all tags and verify publication.'
+      );
+    }
     return [
       packageName,
       {

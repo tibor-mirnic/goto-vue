@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { formatReleaseTagAnnotation } from '../evidence.ts';
+import { publishRelease } from '../publication.ts';
 import { inspectRemoteRelease, openPublicationRemote } from '../publicationRemote.ts';
 
 const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
@@ -228,6 +229,76 @@ test('pushes without updating tracking refs for the configured remote', () => {
   expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(candidateSha);
 });
 
+test('uses the named remote services during publication while preserving unrelated refs', () => {
+  const remoteName = 'Release.Channel';
+  const marker = join(fixture, 'transport-calls');
+  const hooks = join(fixture, 'remote-hooks');
+  const main = 'refs/heads/main';
+  const sentinel = 'refs/heads/sentinel';
+  writeFileSync(marker, '');
+  git(cwd, 'remote', 'rename', 'origin', remoteName);
+  git(cwd, 'config', `remote.${remoteName}.mirror`, 'true');
+  git(cwd, 'config', `remote.${remoteName}.push`, `+refs/heads/candidate:${sentinel}`);
+  git(cwd, 'config', '--add', `remote.${remoteName}.fetch`, `+${main}:refs/heads/implicit`);
+
+  git(remote, 'config', 'uploadpack.hideRefs', main);
+  git(remote, 'config', 'core.hooksPath', hooks);
+  mkdirSync(hooks);
+  writeFileSync(join(hooks, 'pre-receive'), '#!/bin/sh\n[ "${GOTO_FIXTURE_RECEIVE_PACK:-}" = enabled ]\n', {
+    mode: 0o700
+  });
+  for (const [key, service, command] of [
+    ['uploadpack', 'upload-pack', `exec git -c 'uploadpack.hideRefs=!${main}' upload-pack "$@"`],
+    ['receivepack', 'receive-pack', 'GOTO_FIXTURE_RECEIVE_PACK=enabled exec git receive-pack "$@"']
+  ]) {
+    const executable = join(fixture, service);
+    writeFileSync(
+      executable,
+      `#!/bin/sh\nset -eu\nprintf '%s\\n' ${service} >> "\${0%/*}/transport-calls"\n${command}\n`,
+      { mode: 0o700 }
+    );
+    git(cwd, 'config', `remote.${remoteName}.${key}`, executable);
+  }
+  expect(git(cwd, 'ls-remote', remote, main)).toBe('');
+  expect(() => git(cwd, 'push', remote, `${candidateSha}:${main}`)).toThrow(/pre-receive hook declined/);
+
+  setBranch(sentinel, baseSha);
+  const before = localRefs();
+
+  expect(publishRelease({ sourceSha, candidateSha, gitTags, images }, { cwd, remote: remoteName })).toEqual({
+    status: 'completed',
+    branchRef: main,
+    branchSha: candidateSha
+  });
+
+  expect(readFileSync(marker, 'utf8')).toBe('upload-pack\nreceive-pack\nupload-pack\n');
+  expect(git(remote, 'rev-parse', sentinel)).toBe(baseSha);
+  expect(git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads')).toBe(`${main}\n${sentinel}`);
+
+  const mainSha = commit(remote, 'fix: refine the example', candidateSha);
+  setMain(mainSha);
+  writeFileSync(marker, '');
+  expect(inspectRemoteRelease({ sourceSha, candidateSha, gitTags, images }, { cwd, remote: remoteName })).toEqual({
+    status: 'completed',
+    mainSha
+  });
+  expect(readFileSync(marker, 'utf8')).toBe('upload-pack\nupload-pack\n');
+  expect(localRefs()).toBe(before);
+});
+
+test('preserves the named remote proxy authentication and an empty proxy override', () => {
+  git(cwd, 'config', 'remote.origin.proxy', 'http://proxy.example.test:8080');
+  git(cwd, 'config', '--add', 'remote.origin.proxy', '');
+  git(cwd, 'config', 'remote.origin.proxyAuthMethod', 'basic');
+
+  const { address, transportGit } = openPublicationRemote({ cwd });
+  const readConfig = (key: string) =>
+    transportGit('read fixture transport settings', 'config', '--null', '--get', `remote.${address}.${key}`);
+
+  expect(readConfig('proxy')).toBe('\0');
+  expect(readConfig('proxyAuthMethod')).toBe('basic\0');
+});
+
 test('rejects a candidate on main with a partial tag set', () => {
   setMain(candidateSha);
   tag(0);
@@ -323,9 +394,17 @@ test('inspects the selected hotfix branch while main is at another commit', () =
   expect(remoteRefs()).toBe(before);
 });
 
-test('recognizes the hotfix after another commit advances the selected branch', () => {
+test('recognizes the current hotfix after another commit advances the selected branch before local refresh', () => {
   const hotfix = setUpHotfix();
-  makeHotfixTag();
+  git(
+    remote,
+    'tag',
+    '-a',
+    hotfixTag,
+    '-m',
+    `${formatReleaseTagAnnotation(images[0])}\nHotfix-Impact-Policy: 2`,
+    candidateSha
+  );
   const branchSha = commit(remote, 'fix: refine the hotfix', candidateSha);
   setBranch(branchRef, branchSha);
   git(remote, 'tag', '-a', nextHotfixTag, '-m', formatReleaseTagAnnotation(images[0]), branchSha);
@@ -333,6 +412,38 @@ test('recognizes the hotfix after another commit advances the selected branch', 
   expect(inspectHotfix(hotfix)).toEqual({ status: 'completed', branchRef, branchSha });
   expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(baseSha);
   expect(git(remote, 'rev-parse', `refs/tags/${baseTag}`)).toBe(hotfix.baseTagSha);
+});
+
+test('requires a refreshed local snapshot for an older remote hotfix tag', () => {
+  const hotfix = setUpHotfix();
+  makeHotfixTag();
+  setBranch(branchRef, candidateSha);
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/fetch.*branch.*tags/i);
+});
+
+test('requires the exact verified published hotfix tag and branch before recovering aliases', () => {
+  const hotfix = setUpHotfix();
+  const tagRef = `refs/tags/${hotfixTag}`;
+  git(cwd, 'tag', '-a', hotfixTag, '-m', formatReleaseTagAnnotation(images[0]), candidateSha);
+  const publishedHotfixTagSha = git(cwd, 'rev-parse', tagRef);
+  const release = { sourceSha, candidateSha, gitTags: [hotfixTag], images: [images[0]], hotfix, publishedHotfixTagSha };
+  const inspectPublished = () => inspectRemoteRelease(release, { cwd });
+  expect(inspectPublished).toThrow(/published hotfix tag.*verified/i);
+
+  git(cwd, 'push', 'origin', `${candidateSha}:${branchRef}`, tagRef);
+  expect(inspectPublished()).toEqual({ status: 'completed', branchRef, branchSha: candidateSha });
+
+  git(
+    remote,
+    'tag',
+    '-fa',
+    hotfixTag,
+    '-m',
+    `${formatReleaseTagAnnotation(images[0])}\nOther provenance`,
+    candidateSha
+  );
+  expect(inspectPublished).toThrow(/published hotfix tag.*verified/i);
 });
 
 test('requires replanning when the selected hotfix branch advances before publication', () => {

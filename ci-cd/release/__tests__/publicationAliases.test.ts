@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
 import { formatReleaseCommit, formatReleaseTag, formatReleaseTagAnnotation } from '../evidence.ts';
-import { createHotfixReleasePlan } from '../hotfixPlan.ts';
+import { inspectTrustedHotfix, readCurrentHotfixOwners, readHotfixContext } from '../hotfixContext.ts';
 import { candidateTagRegistry } from '../imageRegistry.ts';
 import { saveCandidateImageReceipt } from '../imageTag.ts';
 import { publishReleaseWithAliases } from '../publication.ts';
@@ -161,15 +161,16 @@ test('resumes the original digests after the second alias write is interrupted a
   expect(refs()).toBe(remoteRefs);
 });
 
-test('starts no version alias lookups or writes when Git publication fails', async () => {
+test('preflights aliases without writing them when Git publication fails', async () => {
   const attempt = prepareStable();
   const previous = refs();
   git(remote, 'config', 'receive.advertiseAtomic', 'false');
 
   await expect(publish(attempt)).rejects.toThrow(/Git did not confirm atomic publication/);
-  expect(vi.mocked(candidateTagRegistry.resolve).mock.calls).toEqual(
-    attempt.manifest.images.map(({ repository, candidateTag }) => [repository, candidateTag])
-  );
+  expect(vi.mocked(candidateTagRegistry.resolve).mock.calls).toEqual([
+    ...attempt.manifest.images.map(({ repository, candidateTag }) => [repository, candidateTag]),
+    ...attempt.manifest.images.map(({ repository, version }) => [repository, version])
+  ]);
   expect(candidateTagRegistry.publish).not.toHaveBeenCalled();
   expect(refs()).toBe(previous);
 });
@@ -183,21 +184,25 @@ test('fails before Git publication when the version exceeds the registry tag len
   expect(refs()).toBe(previous);
 });
 
-test('preserves a conflicting version alias while reporting the digest recorded in Git', async () => {
-  const attempt = prepareStable(apps.slice(0, 1));
-  const [{ repository, version, digest }] = attempt.manifest.images;
+test('keeps all Git refs and aliases unchanged when the second app has a conflicting version alias', async () => {
+  const attempt = prepareStable();
+  const previous = refs();
+  const [first, { repository, version, digest }] = attempt.manifest.images;
   const conflictingDigest = `sha256:${'f'.repeat(64)}`;
   const alias = `${repository}:${version}`;
   tags.set(alias, conflictingDigest);
 
-  await expect(publish(attempt)).rejects.toThrow(`conflicts with Git's verified digest ${digest}`);
+  await expect(publish(attempt)).rejects.toThrow(new RegExp(`conflicts with .*verified digest ${digest}`));
+  expect(refs()).toBe(previous);
   expect(candidateTagRegistry.publish).not.toHaveBeenCalled();
+  expect(tags.has(`${first.repository}:${first.version}`)).toBe(false);
   expect(tags.get(alias)).toBe(conflictingDigest);
 });
 
-test('prevents an alias write when the initial version lookup is inconclusive', async () => {
-  const attempt = prepareStable(apps.slice(0, 1));
-  const [{ repository, version }] = attempt.manifest.images;
+test('prevents Git publication and alias writes when a version lookup is inconclusive', async () => {
+  const attempt = prepareStable();
+  const previous = refs();
+  const [first, { repository, version }] = attempt.manifest.images;
   const alias = `${repository}:${version}`;
   vi.mocked(candidateTagRegistry.resolve).mockImplementation(async (name, tag) => {
     const ref = `${name}:${tag}`;
@@ -206,8 +211,52 @@ test('prevents an alias write when the initial version lookup is inconclusive', 
   });
 
   await expect(publish(attempt)).rejects.toThrow(`${alias}. Error: The registry is unreachable.`);
+  expect(refs()).toBe(previous);
   expect(candidateTagRegistry.publish).not.toHaveBeenCalled();
+  expect(tags.has(`${first.repository}:${first.version}`)).toBe(false);
   expect(tags.has(alias)).toBe(false);
+});
+
+test('detects a conflicting alias that appears after preflight and preserves publication evidence', async () => {
+  const attempt = prepareStable(apps.slice(0, 1));
+  const { candidateSha, sourceSha, images } = attempt.manifest;
+  const [{ repository, version, digest }] = images;
+  const [gitTag] = attempt.preparation.gitTags;
+  const alias = `${repository}:${version}`;
+  const conflictingDigest = `sha256:${'f'.repeat(64)}`;
+  const branchTips: string[] = [];
+  vi.mocked(candidateTagRegistry.resolve).mockImplementation(async (name, tag) => {
+    const ref = `${name}:${tag}`;
+    if (ref === alias) {
+      const branchTip = git(remote, 'rev-parse', 'refs/heads/main');
+      branchTips.push(branchTip);
+      if (branchTip === candidateSha) tags.set(alias, conflictingDigest);
+    }
+    return tags.get(ref);
+  });
+
+  await expect(publish(attempt)).rejects.toThrow(`conflicts with Git's verified digest ${digest}`);
+  expect(branchTips).toEqual([sourceSha, candidateSha]);
+  expect(git(remote, 'rev-parse', 'refs/heads/main', `refs/tags/${gitTag}^{}`)).toBe(
+    `${candidateSha}\n${candidateSha}`
+  );
+  expect(candidateTagRegistry.publish).not.toHaveBeenCalled();
+  expect(tags.get(alias)).toBe(conflictingDigest);
+});
+
+test('accepts a matching version alias during fresh publication without rewriting it', async () => {
+  const attempt = prepareStable();
+  const [first, second] = attempt.manifest.images;
+  const alias = `${first.repository}:${first.version}`;
+  tags.set(alias, first.digest);
+
+  await expect(publish(attempt)).resolves.toMatchObject({ status: 'completed' });
+  expect(candidateTagRegistry.publish).toHaveBeenCalledExactlyOnceWith(
+    second.repository,
+    second.version,
+    second.digest
+  );
+  expect(tags.get(alias)).toBe(first.digest);
 });
 
 test('confirms an alias after its write response is lost', async () => {
@@ -243,55 +292,92 @@ test.each(['candidateTag', 'version'] as const)(
   }
 );
 
-test('publishes the exact hotfix alias and preserves stable Git refs and image bindings', async () => {
+test.each(['fresh', 'historical'] as const)('publishes the exact %s hotfix alias', async (mode) => {
   const [, web] = apps;
   const { packageName, directory } = web;
   const repository = `${registryNamespace}/${packageName.slice(1)}`;
-  const baseTag = `${packageName}-1.4.2`;
+  const baseVersion = '1.4.2';
+  const targetVersion = '1.4.3';
+  const version = `${targetVersion}-hotfix.1`;
+  const baseTag = `${packageName}-${baseVersion}`;
   const branchRef = 'refs/heads/customer-recovery';
-  const activeBranches = [{ packageName, branchRef, targetVersion: '1.4.3' }];
+  const activeBranches = [{ packageName, branchRef, targetVersion }];
+  const historical = mode === 'historical';
   const stable = new Map([
-    [`${repository}:1.4.2`, `sha256:${'a'.repeat(64)}`],
-    [`${repository}:1.4.3`, `sha256:${'b'.repeat(64)}`]
+    [`${repository}:${baseVersion}`, `sha256:${'a'.repeat(64)}`],
+    [`${repository}:${targetVersion}`, `sha256:${'b'.repeat(64)}`]
   ]);
   for (const [tag, digest] of stable) tags.set(tag, digest);
 
+  writeFileSync(join(cwd, '.dockerignore'), '.npmrc\n');
   writeManifest(web, '1.4.1');
   commit('build: establish the workspace');
-  writeManifest(web, '1.4.2');
-  const { releaseCommitMessage } = formatReleaseCommit([{ packageName, proposedVersion: '1.4.2' }]);
+  writeManifest(web, baseVersion);
+  const { releaseCommitMessage } = formatReleaseCommit([{ packageName, proposedVersion: baseVersion }]);
   const baseSha = commit(releaseCommitMessage);
-  const annotation = formatReleaseTagAnnotation({ repository, digest: stable.get(`${repository}:1.4.2`)! });
-  git(cwd, 'tag', '-a', baseTag, '-m', annotation, baseSha);
+  const baseAnnotation = formatReleaseTagAnnotation({
+    repository,
+    digest: stable.get(`${repository}:${baseVersion}`)!
+  });
+  git(cwd, 'tag', '-a', baseTag, '-m', baseAnnotation, baseSha);
+  const baseTagSha = git(cwd, 'rev-parse', `refs/tags/${baseTag}`);
   git(cwd, 'switch', '-qc', 'customer-recovery');
-  writeFileSync(join(cwd, directory, 'index.ts'), 'export const retries = 2;\n');
+  if (historical) writeFileSync(join(cwd, '.npmrc'), 'engine-strict=true\n');
+  else writeFileSync(join(cwd, directory, 'index.ts'), 'export const retries = 2;\n');
   const sourceSha = commit('fix: retry interrupted jobs');
   addRemote();
 
-  const plan = createHotfixReleasePlan({ cwd, selection: { baseTag, branchRef, sourceSha }, activeBranches });
-  if (plan.status !== 'release') throw new Error('Expected a hotfix release.');
-  const attempt = prepareCandidate([{ ...web, version: plan.version }], sourceSha);
+  const contextPath = join(fixture, 'hotfix-context.json');
+  const context = { baseTag, baseTagSha, activeBranches };
+  writeFileSync(contextPath, JSON.stringify(context));
+  const { plan } = inspectTrustedHotfix(cwd, readHotfixContext(contextPath, sourceSha, branchRef));
+  expect(plan.status).toBe(historical ? 'no-release' : 'release');
+  const attempt = prepareCandidate([{ ...web, version }], sourceSha);
   const { candidateSha, images } = attempt.manifest;
-  const [{ digest }] = images;
-  const expected = { ...plan, candidateSha };
-  const gitTag = `${packageName}-1.4.3-hotfix.1`;
-  const versionAlias = `${repository}:1.4.3-hotfix.1`;
+  const [image] = images;
+  const { digest } = image;
+  const gitTag = `${packageName}-${version}`;
+  const versionAlias = `${repository}:${version}`;
+  const tagRef = `refs/tags/${gitTag}`;
+  const expected = { ...plan, status: 'release', gitTag, version, candidateSha };
+  writeFileSync(contextPath, JSON.stringify({ ...context, candidateSha }));
+  const ownersPath = join(fixture, 'hotfix-owners.json');
+  writeFileSync(ownersPath, JSON.stringify({ activeBranches }));
   const hotfixAttempt = {
     preparation: { ...attempt.preparation, hotfix: expected },
     manifest: { ...attempt.manifest, hotfix: expected },
-    options: { ...attempt.options, hotfix: { expected, activeBranches } }
+    options: {
+      ...attempt.options,
+      hotfix: readHotfixContext(contextPath, sourceSha, branchRef),
+      readCurrentHotfixOwners: () => readCurrentHotfixOwners(ownersPath)
+    }
   };
+
+  if (historical) {
+    git(cwd, 'tag', '-a', gitTag, '-m', formatReleaseTagAnnotation(image), candidateSha);
+    git(cwd, 'update-ref', branchRef, candidateSha, sourceSha);
+    const previous = refs();
+    await expect(publish(hotfixAttempt)).rejects.toThrow(/published hotfix tag.*verified/i);
+    expect(refs()).toBe(previous);
+    expect(candidateTagRegistry.publish).not.toHaveBeenCalled();
+    git(cwd, 'push', 'origin', `${candidateSha}:${branchRef}`, tagRef);
+  }
 
   await expect(publish(hotfixAttempt)).resolves.toMatchObject({
     status: 'completed',
     images: [{ ...images[0], gitTag, versionAlias }]
   });
-  expect(candidateTagRegistry.publish).toHaveBeenCalledExactlyOnceWith(repository, '1.4.3-hotfix.1', digest);
+  expect(candidateTagRegistry.publish).toHaveBeenCalledExactlyOnceWith(repository, version, digest);
   expect(tags.get(versionAlias)).toBe(digest);
   for (const [tag, previous] of stable) expect(tags.get(tag)).toBe(previous);
   expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(baseSha);
   expect(git(remote, 'rev-parse', `refs/tags/${baseTag}`)).toBe(plan.baseTagSha);
-  expect(git(remote, 'rev-parse', branchRef, `refs/tags/${gitTag}^{}`)).toBe(`${candidateSha}\n${candidateSha}`);
+  expect(git(remote, 'rev-parse', branchRef, `${tagRef}^{}`)).toBe(`${candidateSha}\n${candidateSha}`);
+  const tag = git(remote, 'cat-file', 'tag', tagRef);
+  const expectedAnnotation = historical
+    ? formatReleaseTagAnnotation(image)
+    : `${formatReleaseTagAnnotation(image)}\nHotfix-Impact-Policy: 2`;
+  expect(tag.split('\n\n')[1]).toBe(expectedAnnotation);
 });
 
 test('returns no-release without a checkout, registry or receipts', async () => {

@@ -1,14 +1,14 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assembleReleasePlan } from '@changesets/assemble-release-plan';
-import { defaultConfig } from '@changesets/config';
+import type { assembleReleasePlan } from '@changesets/assemble-release-plan';
 import load from '@commitlint/load';
 import parse from '@commitlint/parse';
 
-import workspaceManifest from '../../package.json' with { type: 'json' };
 import { hasReleaseCommitTitle } from './evidence.ts';
 import type { HistoryCommit, ReleaseHistory } from './history.ts';
 import type { CommitImpact } from './impact.ts';
+import { versionPattern } from './manifests.ts';
 
 type ReleaseBump = 'patch' | 'minor' | 'major';
 
@@ -26,6 +26,10 @@ export type AppVersionPlan = {
   bump: ReleaseBump;
   contributions: readonly Contribution[];
 };
+
+export type ChangesetInput = Parameters<typeof assembleReleasePlan>[0][number];
+export type AppReleaseIntent = Omit<AppVersionPlan, 'proposedVersion'>;
+export type AppReleaseChanges = AppReleaseIntent & { changeset: ChangesetInput };
 
 type Options = { history: ReleaseHistory; impact: readonly CommitImpact[] };
 
@@ -69,57 +73,73 @@ const loadBumpClassifier = async () => {
   };
 };
 
-export const calculateReleaseVersions = async ({ history, impact }: Options): Promise<AppVersionPlan[]> => {
+const bumpOrder = { patch: 0, minor: 1, major: 2 } as const;
+
+export const createChangesetInput = (
+  sourceSha: string,
+  { packageName: name, bump: type, contributions }: AppReleaseIntent,
+  snapshotVersion?: string
+): ChangesetInput => {
+  // The selected source makes IDs repeatable and keeps earlier inputs out of their history.
+  const id = `release-${createHash('sha256')
+    .update(JSON.stringify([sourceSha, name, snapshotVersion]))
+    .digest('hex')}`;
+  return { id, summary: contributions.map(({ subject }) => subject).join('\n\n'), releases: [{ name, type }] };
+};
+
+export const groupReleaseChanges = async ({ history, impact }: Options): Promise<AppReleaseChanges[]> => {
   const classifyBump = await loadBumpClassifier();
-  const apps = Object.values(history.apps);
   const unreleasedShas = new Map(
-    apps.map(({ packageName, commits }) => [packageName, new Set(commits.map(({ sha }) => sha))])
+    Object.values(history.apps).map(({ packageName, commits }) => [packageName, new Set(commits.map(({ sha }) => sha))])
   );
-  const changesets: Parameters<typeof assembleReleasePlan>[0] = [];
-  const commitsBySha = new Map<string, CommitImpact>();
+  const grouped = new Map<string, { bump: ReleaseBump; contributions: Contribution[] }>();
   for (const commit of impact) {
     const { sha, subject, apps } = commit;
     const affected = Object.keys(apps).filter((name) => unreleasedShas.get(name)?.has(sha));
     if (affected.length === 0) continue;
 
-    const type = await classifyBump(commit, affected);
-    changesets.push({ id: sha, summary: subject, releases: affected.map((name) => ({ name, type })) });
-    commitsBySha.set(sha, commit);
+    const bump = await classifyBump(commit, affected);
+    for (const name of affected) {
+      const group = grouped.get(name) ?? { bump, contributions: [] };
+      if (bumpOrder[bump] > bumpOrder[group.bump]) group.bump = bump;
+      group.contributions.push({ sha, subject, reasons: apps[name] });
+      grouped.set(name, group);
+    }
   }
 
-  const { releases } = assembleReleasePlan(
-    changesets,
-    {
-      rootDir,
-      tool: { type: 'pnpm' },
-      // Image impact has already accounted for workspace dependencies.
-      rootPackage: {
-        dir: rootDir,
-        packageJson: { name: workspaceManifest.name, version: workspaceManifest.version, private: true }
-      },
-      packages: apps.map(({ packageName, currentVersion }) => ({
-        dir: join(rootDir, packageName),
-        packageJson: { name: packageName, version: currentVersion, private: true }
-      }))
-    },
-    { ...defaultConfig, privatePackages: { ...defaultConfig.privatePackages, version: true } },
-    undefined
-  );
-
-  return releases
-    .sort((left, right) => left.name.localeCompare(right.name, 'en'))
-    .flatMap(({ name: packageName, type: bump, newVersion: proposedVersion, changesets: shas }) => {
-      if (bump === 'none') return [];
+  return [...grouped]
+    .sort(([left], [right]) => left.localeCompare(right, 'en'))
+    .map(([packageName, group]) => {
       const { baselineSha, currentVersion } = history.apps[packageName];
-      if (!proposedVersion || proposedVersion.split('.').some((part) => !Number.isSafeInteger(Number(part)))) {
-        throw new Error(
-          `Could not apply a ${bump} bump to ${packageName} at ${baselineSha} from version ${currentVersion}.`
-        );
-      }
-      const contributions = shas.map((sha) => {
-        const { subject, apps } = commitsBySha.get(sha)!;
-        return { sha, subject, reasons: apps[packageName] };
-      });
-      return [{ packageName, baselineSha, currentVersion, proposedVersion, bump, contributions }];
+      const app = { packageName, baselineSha, currentVersion, ...group };
+      return { ...app, changeset: createChangesetInput(history.sourceSha, app) };
     });
 };
+
+const stableVersion = new RegExp(`^${versionPattern}$`);
+const bumpIndex = { major: 0, minor: 1, patch: 2 } as const;
+
+export const expectedStableVersion = ({ packageName, baselineSha, currentVersion, bump }: AppReleaseIntent) => {
+  const parts = currentVersion.split('.').map(Number);
+  const index = bumpIndex[bump];
+  if (
+    !stableVersion.test(currentVersion) ||
+    !parts.every(Number.isSafeInteger) ||
+    !Number.isSafeInteger(parts[index] + 1)
+  ) {
+    throw new Error(
+      `Could not apply a ${bump} bump to ${packageName} at ${baselineSha} from version ${currentVersion}.`
+    );
+  }
+  parts[index] += 1;
+  parts.fill(0, index + 1);
+  return parts.join('.');
+};
+
+export const projectAppVersion = (
+  { packageName, baselineSha, currentVersion, bump, contributions }: AppReleaseIntent,
+  proposedVersion: string
+): AppVersionPlan => ({ packageName, baselineSha, currentVersion, proposedVersion, bump, contributions });
+
+export const calculateReleaseVersions = async (options: Options): Promise<AppVersionPlan[]> =>
+  (await groupReleaseChanges(options)).map((app) => projectAppVersion(app, expectedStableVersion(app)));

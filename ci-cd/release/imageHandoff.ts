@@ -3,15 +3,10 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { checkCandidateWorktree } from './candidateTree.ts';
-import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
+import { formatReleaseCommit, formatReleaseTag, verifyReleaseChanges } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
 import { type TrustedHotfixContext, inspectTrustedHotfix } from './hotfixContext.ts';
-import {
-  type HotfixSelectionOptions,
-  type HotfixTagEvidence,
-  type HotfixVersionPlan,
-  inspectHotfixPlan
-} from './hotfixPlan.ts';
+import type { HotfixTagEvidence, HotfixVersionPlan } from './hotfixPlan.ts';
 import {
   imageRepositoryPathForPackage,
   isImageRegistryHost,
@@ -24,9 +19,7 @@ type Options = {
   cwd: string;
   sourceSha: string;
   registryNamespace?: string;
-  hotfix?:
-    | TrustedHotfixContext
-    | { expected: HotfixVersionPlan; activeBranches: HotfixSelectionOptions['activeBranches'] };
+  hotfix?: TrustedHotfixContext;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -53,17 +46,24 @@ const readVersionedApps = (git: Git, sourceSha: string, candidateSha: string, re
   const candidate = readManifests(candidateSha);
   if (source.size !== candidate.size) throw new Error('The candidate must preserve the source app manifests.');
 
-  const apps = [];
+  const versions = [];
   for (const [packageName, { path, manifest }] of candidate) {
     const before = source.get(packageName);
     if (before?.path !== path)
       throw new Error(`The candidate changed the source directory or package name for ${path}.`);
     const { version } = manifest;
     if (before.manifest.version === version) continue;
-    checkManifestVersionChange(path, before.manifest, manifest, version);
-    apps.push({ packageName, directory: posix.dirname(path), version });
+    if (!requireStableVersion) checkManifestVersionChange(path, before.manifest, manifest, version);
+    versions.push({ packageName, path, manifest, expectedVersion: version });
   }
-  return apps.sort((left, right) => left.packageName.localeCompare(right.packageName, 'en'));
+  if (requireStableVersion) verifyReleaseChanges(git, { sha: candidateSha, parentSha: sourceSha }, versions);
+  return versions
+    .map(({ packageName, path, expectedVersion: version }) => ({
+      packageName,
+      directory: posix.dirname(path),
+      version
+    }))
+    .sort((left, right) => left.packageName.localeCompare(right.packageName, 'en'));
 };
 
 const readImageApps = (
@@ -109,48 +109,26 @@ const verifyHotfixSelection = (
   input: Record<string, unknown>,
   { hotfix, cwd, sourceSha }: Options,
   git: Git
-): { hotfix?: HotfixVersionPlan; priorHotfixTags?: readonly HotfixTagEvidence[] } => {
+): { hotfix?: HotfixVersionPlan; priorHotfixTags?: readonly HotfixTagEvidence[]; publishedHotfixTagSha?: string } => {
   if (!hotfix) {
     if ('hotfix' in input) throw new Error('Provide the independent hotfix selection for this preparation result.');
     return {};
   }
 
-  const checkExpected = (expected: HotfixVersionPlan) => {
-    if (
-      !isDeepStrictEqual(input.hotfix, expected) ||
-      input.status !== expected.status ||
-      sourceSha !== expected.sourceSha ||
-      (expected.status === 'release' &&
-        (typeof expected.candidateSha !== 'string' || input.candidateSha !== expected.candidateSha))
-    ) {
-      throw new Error('The preparation result must match the independently trusted hotfix selection and candidate.');
-    }
+  const { plan, priorHotfixTags, publishedHotfixTagSha } = inspectTrustedHotfix(cwd, hotfix, git);
+  if (
+    !isDeepStrictEqual(input.hotfix, plan) ||
+    input.status !== plan.status ||
+    sourceSha !== plan.sourceSha ||
+    (plan.status === 'release' && (typeof plan.candidateSha !== 'string' || input.candidateSha !== plan.candidateSha))
+  ) {
+    throw new Error('The preparation result must match the independently trusted hotfix selection and candidate.');
+  }
+  return {
+    hotfix: plan,
+    ...(priorHotfixTags?.length && { priorHotfixTags }),
+    ...(publishedHotfixTagSha && { publishedHotfixTagSha })
   };
-
-  if ('selection' in hotfix) {
-    const { plan, priorHotfixTags } = inspectTrustedHotfix(cwd, hotfix, git);
-    checkExpected(plan);
-    return { hotfix: plan, ...(priorHotfixTags?.length && { priorHotfixTags }) };
-  }
-
-  const { expected, activeBranches } = hotfix;
-  checkExpected(expected);
-
-  const { baseTag, branchRef } = expected;
-  const { plan: verified, priorHotfixTags } = inspectHotfixPlan({
-    cwd,
-    git,
-    selection: { baseTag, branchRef, sourceSha },
-    activeBranches,
-    savedAttempt:
-      expected.status === 'release' && expected.candidateSha !== null
-        ? { ...expected, candidateSha: expected.candidateSha }
-        : undefined
-  });
-  if (!isDeepStrictEqual(verified, expected)) {
-    throw new Error('The hotfix selection must match the verified release line and version.');
-  }
-  return { hotfix: verified, ...(priorHotfixTags?.length && { priorHotfixTags }) };
 };
 
 export const readImageHandoff = (json: string, options: Options) => {

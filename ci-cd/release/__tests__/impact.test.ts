@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
-import { mapReleaseImpact, readReleaseHistory } from '../../release.ts';
+import { createReleasePlan, mapReleaseImpact, readReleaseHistory } from '../../release.ts';
 
 const api = '@sample/backend';
 const nuxt = '@sample/server-rendered';
@@ -63,8 +63,21 @@ beforeEach(() => {
   git('init', '-qb', 'main');
   write('pnpm-workspace.yaml', 'packages:\n  - apps/*\n  - packages/*/*\n');
   manifest('apps/api', api, { devDependencies: deps(ui) });
-  manifest('apps/nuxt', nuxt, { dependencies: deps(palette, ssr), scripts: { build: 'nuxt build' } });
-  manifest('apps/vite', vite, { dependencies: deps(palette), scripts: { build: 'vp run vue:typecheck && vp build' } });
+  manifest('apps/nuxt', nuxt, {
+    dependencies: deps(palette, ssr),
+    scripts: {
+      build: 'vp run build:dependencies && nuxt build',
+      'build:dependencies': `vp run --filter "${nuxt}^..." --concurrency-limit 1 build`
+    }
+  });
+  manifest('apps/vite', vite, { dependencies: deps(palette), scripts: { build: 'vp run compile && vp build' } });
+  write(
+    'apps/vite/vite.config.ts',
+    `import { defineConfig } from 'vite-plus';
+    export default defineConfig(async () => {
+      return { run: { tasks: { compile: { command: 'vp build', dependsOn: ['${palette}#build'] } } } };
+    });`
+  );
   manifest('apps/vite-e2e', '@sample/e2e', { dependencies: deps(ui) });
   manifest('packages/domain/palette', palette, {
     dependencies: deps(ui),
@@ -138,6 +151,180 @@ test('counts a Vue build tool reached through a custom Vite+ task dependency', (
   const sourceSha = commit();
 
   expect(impact(sourceSha).at(-1)?.apps[api]).toEqual([{ kind: 'build-tool', path, dependencyPath: [api] }]);
+});
+
+test.each([
+  'node --max-old-space-size=4096 ../../tooling/vueTsc.cjs -p tsconfig.vue.json',
+  'node --enable-source-maps -- "../../tooling/vueTsc.cjs" -p tsconfig.vue.json',
+  'node -- ../../tooling/vueTsc.cjs -p tsconfig.vue.json',
+  'node --require ./configure.cjs ../../tooling/vueTsc.cjs -p tsconfig.vue.json'
+])('counts the Vue tool as the Node entry point in %s', (build) => {
+  manifest('apps/api', api, { scripts: { build } });
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toEqual([{ kind: 'build-tool', path, dependencyPath: [api] }]);
+});
+
+test.each([
+  'node --max-old-space-size=4096 ./build.cjs ../../tooling/vueTsc.cjs',
+  'node --enable-source-maps -- ./build.cjs ../../tooling/vueTsc.cjs',
+  'node --require ../../tooling/vueTsc.cjs ./build.cjs'
+])('ignores a Vue tool reference outside the Node entry point in %s', (build) => {
+  manifest('apps/api', api, { scripts: { build } });
+  commit();
+  write('tooling/vueTsc.cjs', 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toBeUndefined();
+});
+
+test('reports unsupported Node options that leave the Vue tool entry point unresolved', () => {
+  manifest('apps/api', api, {
+    scripts: { build: 'node --title build ../../tooling/vueTsc.cjs -p tsconfig.vue.json' }
+  });
+  commit();
+  write('tooling/vueTsc.cjs', 'new tool');
+  const sourceSha = commit();
+
+  expect(() => impact(sourceSha)).toThrow(`Cannot resolve production task ${api}#build in apps/api`);
+});
+
+test('follows production builds into a workspace dependency with a custom manifest task', () => {
+  write(
+    'packages/domain/palette/vite.config.ts',
+    `import { defineConfig } from 'vite-plus';
+    const dependencyBuilds = [{ task: 'build', from: 'dependencies' as const }];
+    export default defineConfig({ run: { tasks: {
+      declarations: { command: 'tsc', dependsOn: dependencyBuilds }
+    } } });`
+  );
+  manifest('packages/infrastructure/ui', ui, {
+    scripts: { build: 'vp run compile', compile: 'node "../../../tooling/vueTsc.cjs" -p tsconfig.vue.json' }
+  });
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps).toEqual({
+    [vite]: [{ kind: 'build-tool', path, dependencyPath: [vite, palette, ui] }],
+    [nuxt]: [{ kind: 'build-tool', path, dependencyPath: [nuxt, palette, ui] }]
+  });
+});
+
+test('ignores Vue tool references in unrelated checks and dependency builds', () => {
+  manifest('apps/api', api, { dependencies: deps(ui), scripts: { build: 'vp run compile' } });
+  write(
+    'apps/api/vite.config.ts',
+    `export default { run: { tasks: {
+      compile: { command: 'echo "node ../../tooling/vueTsc.cjs" && tsc', dependsOn: ['prepare'] },
+      prepare: { command: 'tsc' },
+      check: { command: 'node ../../tooling/vueTsc.cjs' }
+    } } };`
+  );
+  manifest('packages/infrastructure/ui', ui, { scripts: { build: 'node ../../../tooling/vueTsc.cjs' } });
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toBeUndefined();
+});
+
+test('uses the prior revision when a build stops invoking the Vue tool', () => {
+  manifest('apps/api', api, {
+    scripts: { build: 'vp run compile', compile: 'node ../../tooling/vueTsc.cjs' }
+  });
+  commit();
+  manifest('apps/api', api, { scripts: { build: 'tsc' } });
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toContainEqual({ kind: 'build-tool', path, dependencyPath: [api] });
+});
+
+test('reports a reachable dynamic Vite+ task when analyzing a Vue tool edit', () => {
+  manifest('apps/api', api, { scripts: { build: 'vp run compile' } });
+  write(
+    'apps/api/vite.config.ts',
+    `const command = () => 'node ../../tooling/vueTsc.cjs';
+    export default { run: { tasks: { compile: { command: command() } } } };`
+  );
+  commit();
+  write('tooling/vueTsc.cjs', 'new tool');
+  const sourceSha = commit();
+
+  expect(() => impact(sourceSha)).toThrow(`Cannot resolve production task ${api}#compile in apps/api`);
+});
+
+test('starts a build declared in a parenthesized Vite+ config callback', () => {
+  write(
+    'apps/api/vite.config.ts',
+    `import { defineConfig } from 'vite-plus';
+    export default defineConfig(() => ({ run: { tasks: { build: 'node ../../tooling/vueTsc.cjs' } } }));`
+  );
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toEqual([{ kind: 'build-tool', path, dependencyPath: [api] }]);
+});
+
+test('records an explicit workspace task even when the app does not depend on its package', () => {
+  const tools = '@sample/build-tools';
+  manifest('apps/api', api, { scripts: { build: `vp run ${tools}#compile` } });
+  manifest('packages/infrastructure/build-tools', tools, { scripts: { compile: 'node ../../../tooling/vueTsc.cjs' } });
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toEqual([{ kind: 'build-tool', path, dependencyPath: [api, tools] }]);
+});
+
+test.each(['vp run --cache compile', 'vp run compile && echo done > build.log'])(
+  'traces the Vue tool from %s',
+  (build) => {
+    manifest('apps/api', api, { scripts: { build, compile: 'node ../../tooling/vueTsc.cjs' } });
+    commit();
+    const path = 'tooling/vueTsc.cjs';
+    write(path, 'new tool');
+    const sourceSha = commit();
+
+    expect(impact(sourceSha).at(-1)?.apps[api]).toEqual([{ kind: 'build-tool', path, dependencyPath: [api] }]);
+  }
+);
+
+test('follows workspace development and peer tasks selected by a production build', () => {
+  const regular = '@sample/regular-tool';
+  const dev = '@sample/dev-tool';
+  const peer = '@sample/peer-tool';
+  const optional = '@sample/optional-tool';
+  manifest('apps/api', api, {
+    scripts: { build: `vp run --filter "${api}^..." compile` },
+    dependencies: deps(regular),
+    devDependencies: deps(dev),
+    peerDependencies: deps(peer),
+    optionalDependencies: deps(optional)
+  });
+  for (const name of [regular, dev, peer, optional]) {
+    manifest(`packages/infrastructure/${name.split('/')[1]}`, name, {
+      scripts: { compile: 'node ../../../tooling/vueTsc.cjs' }
+    });
+  }
+  commit();
+  const path = 'tooling/vueTsc.cjs';
+  write(path, 'new tool');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha).at(-1)?.apps[api]).toEqual(
+    [dev, peer, regular].map((name) => ({ kind: 'build-tool', path, dependencyPath: [api, name] }))
+  );
 });
 
 test('uses the old production graph and both file owners when a dependency is removed or moved', () => {
@@ -234,6 +421,112 @@ test('filters release-only root script edits and counts unrelated root changes',
   ]);
 });
 
+test('plans no release for files excluded by the repository Docker context', async () => {
+  write('package.json', JSON.stringify({ private: true }));
+  write('.dockerignore', readFileSync(new URL('../../../.dockerignore', import.meta.url), 'utf8'));
+  onboardingSha = commit('chore: configure the Docker context');
+  write('.env.example');
+  const env = commit();
+  write('apps/api/.npmrc', 'engine-strict=true\n');
+  const sourceSha = commit();
+
+  expect(appsByCommit(sourceSha)).toEqual([
+    [env, []],
+    [sourceSha, []]
+  ]);
+  expect(await createReleasePlan({ cwd, sourceSha, onboardingSha })).toMatchObject({ status: 'no-release' });
+});
+
+test('uses the Dockerfile override and the last matching rule for repository-relative paths', () => {
+  write('.dockerignore', '**/.env.*\n**/.npmrc\n');
+  write('apps/api/Dockerfile', 'FROM scratch\n');
+  write(
+    'apps/api/Dockerfile.dockerignore',
+    '\uFEFF# Docker context\r\n /settings/ \r\n!settings/deep/\r\nsettings/deep/.env.secret\r\n'
+  );
+  onboardingSha = commit('chore: configure the Docker contexts');
+  write('settings/deep/.env.example');
+  write('settings/deep/.env.secret');
+  write('settings/.env.example');
+  write('.npmrc', 'engine-strict=true\n');
+  const localInputs = commit();
+  write('container-input.sh');
+  const sourceSha = commit();
+
+  const [local, unknown] = impact(sourceSha);
+  expect(local).toMatchObject({ sha: localInputs });
+  expect(local.apps).toEqual({
+    [api]: [
+      { kind: 'unclassified', path: 'settings/deep/.env.example' },
+      { kind: 'workspace', path: '.npmrc' }
+    ]
+  });
+  expect(unknown.apps).toEqual(
+    Object.fromEntries([api, vite, nuxt].map((app) => [app, [{ kind: 'unclassified', path: 'container-input.sh' }]]))
+  );
+});
+
+test('uses the committed rules from each side for added and removed build inputs', () => {
+  const override = 'apps/api/Dockerfile.dockerignore';
+  const excludes = '**/.env.*\napps/api/Dockerfile.dockerignore\napps/api/Dockerfile\n';
+  write('.dockerignore', excludes);
+  write('apps/api/Dockerfile', 'FROM scratch\n');
+  write(override, `${excludes}!.env.removed\n`);
+  write('.env.removed');
+  onboardingSha = commit('chore: configure the Docker contexts');
+  git('rm', '.env.removed');
+  write('.env.added');
+  write(override, `${excludes}!.env.added\n`);
+  write('apps/api/Dockerfile', 'FROM scratch\n# revised build\n');
+  const sourceSha = commit();
+  write('.dockerignore', '**\n');
+  write(override, '**\n');
+
+  expect(impact(sourceSha)[0].apps).toEqual({
+    [api]: [
+      { kind: 'app', path: 'apps/api/Dockerfile' },
+      { kind: 'app', path: override },
+      { kind: 'unclassified', path: '.env.added' },
+      { kind: 'unclassified', path: '.env.removed' }
+    ]
+  });
+});
+
+test('attributes ignore rule changes to the apps that load them on either side', () => {
+  const override = 'apps/api/Dockerfile.dockerignore';
+  write('.dockerignore', '**/.env.*\n.dockerignore\n');
+  write('apps/api/Dockerfile', 'FROM scratch\n');
+  write(override, `${override}\n`);
+  onboardingSha = commit('chore: configure the Docker contexts');
+  write('.dockerignore', '**/.env.*\n.dockerignore\n**/.npmrc\n');
+  const rootRules = commit();
+  git('rm', override);
+  const removedOverride = commit();
+  write('.npmrc', 'engine-strict=true\n');
+  const withoutOverride = commit();
+  write(override, '');
+  const emptyOverride = commit();
+  write('.npmrc', 'engine-strict=false\n');
+  const sourceSha = commit();
+
+  expect(appsByCommit(sourceSha)).toEqual([
+    [rootRules, [vite, nuxt]],
+    [removedOverride, [api]],
+    [withoutOverride, []],
+    [emptyOverride, [api]],
+    [sourceSha, [api]]
+  ]);
+  expect(impact(sourceSha)[1].apps[api]).toEqual([{ kind: 'app', path: override }]);
+});
+
+test('reports a symbolic-link Docker ignore file with its committed revision and path', () => {
+  write('context.rules', '**/.env.*\n');
+  symlinkSync('context.rules', join(cwd, '.dockerignore'));
+  const sourceSha = commit();
+
+  expect(() => impact(sourceSha)).toThrow(`Expected a regular file at ${sourceSha}:.dockerignore.`);
+});
+
 test('uses the actual first parent of a merge and includes its changes once', () => {
   git('switch', '-qc', 'fixture');
   write(apiFile, 'branch API');
@@ -259,4 +552,52 @@ test('maps a root commit against an empty tree if included in the supplied histo
 
   expect(Object.keys(result.apps)).toEqual([api, vite, nuxt]);
   expect(result.apps[api]).toContainEqual({ kind: 'app', path: apiFile });
+});
+
+test('reuses adjacent workspace snapshots and reads the actual parent across a history gap', () => {
+  write(apiFile, 'API change');
+  const first = commit();
+  const paletteManifest = 'packages/domain/palette/package.json';
+  const ssrManifest = 'packages/domain/palette-ssr/package.json';
+  manifest('packages/domain/palette', palette);
+  manifest('packages/domain/palette-ssr', ssr);
+  write(uiFile, 'UI change while removing the dependency');
+  const removal = commit();
+  write(uiFile, 'UI change after removing the dependency');
+  const sourceSha = commit();
+
+  const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
+  const treeShas: string[] = [];
+  const trackedGit = (...args: string[]) => {
+    if (args[0] === 'ls-tree' && args[2] === '-rz') treeShas.push(args[3]);
+    return git(...args);
+  };
+  const linear = mapReleaseImpact({ cwd, history, git: trackedGit });
+
+  expect(linear.map(({ sha, apps }) => [sha, apps])).toEqual([
+    [first, { [api]: [{ kind: 'app', path: apiFile }] }],
+    [
+      removal,
+      {
+        [vite]: [
+          { kind: 'dependency', path: paletteManifest, dependencyPath: [vite, palette] },
+          { kind: 'dependency', path: uiFile, dependencyPath: [vite, palette, ui] }
+        ],
+        [nuxt]: [
+          { kind: 'dependency', path: ssrManifest, dependencyPath: [nuxt, ssr] },
+          { kind: 'dependency', path: paletteManifest, dependencyPath: [nuxt, palette] },
+          { kind: 'dependency', path: uiFile, dependencyPath: [nuxt, palette, ui] }
+        ]
+      }
+    ],
+    [sourceSha, {}]
+  ]);
+  expect(treeShas).toEqual([onboardingSha, first, removal, sourceSha]);
+
+  for (const app of Object.values(history.apps)) app.commits = app.commits.filter(({ sha }) => sha !== removal);
+  treeShas.length = 0;
+  const discontinuous = mapReleaseImpact({ cwd, history, git: trackedGit });
+
+  expect(discontinuous).toEqual([linear[0], linear[2]]);
+  expect(treeShas).toEqual([onboardingSha, first, removal, sourceSha]);
 });

@@ -28,23 +28,41 @@ export const isWithinCandidateCheckout = (path: string, checkout: string, git: R
   return [realpathSync.native(checkout), ...gitPaths].some((parent) => isWithin(parent, path));
 };
 
-const checkArchiveAttributes = (
-  cwd: string,
-  git: ReturnType<typeof gitIn>,
-  candidateSha: string,
-  env: NodeJS.ProcessEnv
-) => {
-  // Include directories because export-ignore on a directory omits its whole subtree.
-  const files = git('ls-tree', '--full-tree', '-r', '-t', '--name-only', '-z', candidateSha);
+const checkArchiveAttributes = (cwd: string, candidateSha: string, env: NodeJS.ProcessEnv) => {
+  const gitOptions = { cwd, env, maxBuffer: 64 * 1024 * 1024 };
+  const tree = execFileSync(
+    'git',
+    ['--no-replace-objects', 'ls-tree', '--full-tree', '-r', '-t', '-z', candidateSha],
+    gitOptions
+  );
+  const paths: Buffer[] = [];
+  for (let start = 0; start < tree.length;) {
+    const end = tree.indexOf(0, start);
+    const separator = tree.indexOf(9, start);
+    const mode = tree.toString('ascii', start, start + 6);
+    // Match Git archive's trailing slash on directories and Git links.
+    paths.push(tree.subarray(separator + 1, end), Buffer.from(mode === '040000' || mode === '160000' ? '/\0' : '\0'));
+    start = end + 1;
+  }
   const attributes = execFileSync(
     'git',
-    ['--no-replace-objects', 'check-attr', '--cached', '-z', '--stdin', 'export-ignore', 'export-subst'],
+    [
+      '--no-replace-objects',
+      '-c',
+      'core.attributesFile=/dev/null',
+      '-c',
+      'core.ignoreCase=false',
+      'check-attr',
+      '--cached',
+      '-z',
+      '--stdin',
+      'export-ignore',
+      'export-subst'
+    ],
     {
-      cwd,
-      env: { ...env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+      ...gitOptions,
       encoding: 'utf8',
-      input: files,
-      maxBuffer: 64 * 1024 * 1024
+      input: Buffer.concat(paths)
     }
   ).split('\0');
   for (let index = 0; index < attributes.length - 1; index += 3) {
@@ -54,28 +72,47 @@ const checkArchiveAttributes = (
   }
 };
 
-const archiveContext = (
-  cwd: string,
-  git: ReturnType<typeof gitIn>,
-  candidateSha: string,
-  temp: string,
-  env: NodeJS.ProcessEnv
-) => {
-  checkArchiveAttributes(cwd, git, candidateSha, env);
+const archiveContext = (git: ReturnType<typeof gitIn>, candidateSha: string, temp: string, env: NodeJS.ProcessEnv) => {
+  const archiveRepo = join(temp, 'archive.git');
+  const isolatedEnv = {
+    ...env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_OPTIONAL_LOCKS: '0'
+  };
+  const objectFormat = git('rev-parse', '--show-object-format').trim();
+  gitIn(temp, isolatedEnv)('init', '--bare', '--template=', `--object-format=${objectFormat}`, archiveRepo);
+  const archiveEnv = {
+    ...isolatedEnv,
+    GIT_OBJECT_DIRECTORY: git('rev-parse', '--path-format=absolute', '--git-path', 'objects').replace(/\n$/, '')
+  };
+  const indexEnv = { ...archiveEnv, GIT_INDEX_FILE: join(temp, 'candidate-index') };
+  gitIn(archiveRepo, indexEnv)('read-tree', candidateSha);
+  checkArchiveAttributes(archiveRepo, candidateSha, indexEnv);
+
   const archive = join(temp, 'candidate.tar');
   const context = join(temp, 'context');
-  git(
+  // The isolated bare repository's empty index keeps checkout conversions out of the archive.
+  gitIn(archiveRepo, archiveEnv)(
+    '-c',
+    'core.attributesFile=/dev/null',
     '-c',
     'core.autocrlf=false',
     '-c',
     'tar.umask=0022',
     'archive',
     '--format=tar',
+    '--worktree-attributes',
     `--output=${archive}`,
     candidateSha
   );
   mkdirSync(context);
-  execFileSync('tar', ['-xf', archive, '-C', context], { env: { ...env, TAR_OPTIONS: undefined } });
+  // Treat tracked ._ files as ordinary entries when extracting with bsdtar.
+  execFileSync('tar', ['-xpf', archive, '-C', context], {
+    env: { ...env, TAR_OPTIONS: undefined, TAR_READER_OPTIONS: 'tar:!mac-ext' }
+  });
   rmSync(archive);
   return context;
 };
@@ -167,7 +204,7 @@ export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBu
   const temp = mkdtempSync(join(root, 'goto-image-build-'));
   const images: CandidateImageBuild[] = [];
   try {
-    const context = archiveContext(cwd, git, candidateSha, temp, env);
+    const context = archiveContext(git, candidateSha, temp, env);
     checkContextFile(context, '.dockerignore', true);
     const metadata = join(temp, 'build.json');
     for (const app of apps) {

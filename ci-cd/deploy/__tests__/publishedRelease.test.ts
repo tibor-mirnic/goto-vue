@@ -137,6 +137,17 @@ test.each([
   ],
   ['mismatched Git tag', { ...stable, images: [api, { ...web, gitTag: api.gitTag }] }, /Git tag/i],
   ['duplicate app', { ...stable, images: [api, image('api', '2.2.0', '4')] }, /duplicate app/i],
+  [
+    'duplicate deployment directory',
+    {
+      ...stable,
+      images: [
+        { ...api, directory: 'apps/vite' },
+        { ...web, directory: 'apps/vite' }
+      ]
+    },
+    /duplicate deployment directory.*apps\/vite/i
+  ],
   ['empty publication', { ...stable, images: [] }, /published image/i],
   ['mismatched hotfix', { ...stable, hotfix, images: [web] }, /hotfix/i]
 ])('rejects %s before any target call', (_label, publication, message) => {

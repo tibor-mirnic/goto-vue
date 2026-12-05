@@ -315,7 +315,11 @@ const setUpHotfix = () => {
     publishOn: (plan: typeof selected) =>
       publishRelease(
         { ...release, hotfix: { ...plan, candidateSha } },
-        { cwd, activeBranches: [owner(plan.branchRef)] }
+        {
+          cwd,
+          activeBranches: [owner(plan.branchRef)],
+          readCurrentHotfixOwners: () => [owner(plan.branchRef)]
+        }
       )
   };
 };
@@ -348,7 +352,16 @@ test.each([true, false])(
     const gitTag = selected.gitTag;
     const tagRef = `refs/tags/${gitTag}`;
     const baseRef = `refs/tags/${selected.baseTag}`;
-    git(cwd, 'tag', '--no-sign', '-a', gitTag, '-m', formatReleaseTagAnnotation(images[1]), release.candidateSha);
+    git(
+      cwd,
+      'tag',
+      '--no-sign',
+      '-a',
+      gitTag,
+      '-m',
+      `${formatReleaseTagAnnotation(images[1])}\nHotfix-Impact-Policy: 2`,
+      release.candidateSha
+    );
     const push = `"$FIXTURE_GIT" push --no-verify --atomic origin ${release.candidateSha}:${contender.branchRef} '${tagRef}'`;
     if (advertised) installLocalHook(push);
     else interceptPush(push);

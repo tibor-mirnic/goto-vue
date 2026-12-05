@@ -153,6 +153,26 @@ test('includes an app introduction after onboarding and uses its initial manifes
   expect(history.apps['@sample/executor'].commits.map(({ sha }) => sha)).toEqual([introduced, sourceSha]);
 });
 
+test('rejects a source manifest version that differs from its onboarding baseline', () => {
+  manifest('api', '2.0.0');
+  const sourceSha = commit('-m', 'fix: handle an empty queue');
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(
+    /apps\/api\/package\.json.*0\.0\.0.*2\.0\.0/
+  );
+});
+
+test('rejects a manual version change after an app introduction', () => {
+  manifest('queue-runner', '1.4.0');
+  commit('-m', 'feat: add a queue worker');
+  manifest('queue-runner', '2.0.0');
+  const sourceSha = commit('-m', 'fix: handle an empty queue');
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(
+    /apps\/queue-runner\/package\.json.*1\.4\.0.*2\.0\.0/
+  );
+});
+
 test('retains releases across directory moves and filters releases of removed apps', () => {
   manifest('api', '0.0.1');
   const apiRelease = commit('-m', 'chore: release @sample/api:v0.0.1');
@@ -300,14 +320,20 @@ test('ignores releases on merged branches and rejects their commits as onboardin
   tag('@sample/api-v0.0.1');
   git('switch', 'main');
   git('merge', '--no-ff', 'topic', '-m', 'feat: integrate the topic');
-  const sourceSha = git('rev-parse', 'HEAD');
+  const mergeSha = git('rev-parse', 'HEAD');
 
-  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha: sideRelease })).toThrow(
-    new RegExp(`onboarding.*${sideRelease}.*first-parent.*${sourceSha}`, 'i')
+  expect(() => readReleaseHistory({ cwd, sourceSha: mergeSha, onboardingSha: sideRelease })).toThrow(
+    new RegExp(`onboarding.*${sideRelease}.*first-parent.*${mergeSha}`, 'i')
   );
+  expect(() => readReleaseHistory({ cwd, sourceSha: mergeSha, onboardingSha })).toThrow(
+    /apps\/api\/package\.json.*0\.0\.0.*0\.0\.1/
+  );
+
+  manifest('api', '0.0.0');
+  const sourceSha = commit('-m', 'fix: restore the first-parent version');
   const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
   expect(history.apps['@sample/api']).toMatchObject({ baselineSha: onboardingSha, currentVersion: '0.0.0' });
-  expect(history.apps['@sample/api'].commits.map(({ sha }) => sha)).toEqual([sourceSha]);
+  expect(history.apps['@sample/api'].commits.map(({ sha }) => sha)).toEqual([mergeSha, sourceSha]);
   expect(history.apps['@sample/api'].commits[0]?.parentSha).toBe(onboardingSha);
 });
 

@@ -119,15 +119,15 @@ curl -si 'http://127.0.0.1:3000/api/palette-ssr?name=aurora&name=aurora'
 
 ### Deploy the Vite static build
 
-The Vite build writes static files to `apps/vite/dist/`. The release image packages them under `/dist/`. With `crane` and registry access, set `VITE_IMAGE` to the published image's `repository@sha256:…` reference and `VITE_PLATFORM` to its platform (`linux/amd64` or `linux/arm64`, for example). Run this in Bash to extract the files into a new `./site` directory.
+The Vite build writes static files to `apps/vite/dist/`. The release image packages them under `/dist/`. With `crane` and registry access, set `VITE_IMAGE` to the published image's `repository@sha256:…` reference and `VITE_PLATFORM` to its platform (`linux/amd64` or `linux/arm64`, for example). Run this in Bash to extract the files into a fresh directory.
 
 ```bash
-set -o pipefail
-mkdir ./site &&
-  crane export --platform "$VITE_PLATFORM" "$VITE_IMAGE" - | tar -xf - -C ./site --strip-components=1 dist
+set -euo pipefail
+site=$(mktemp -d "${TMPDIR:-/tmp}/goto-vite-site.XXXXXX")
+crane export --platform "$VITE_PLATFORM" "$VITE_IMAGE" - | tar -xf - -C "$site" --strip-components=1 dist
 ```
 
-Publish the contents of `./site` at the CDN site root. Route same-origin `/api/` requests to Hono before applying the SPA fallback. Preserve the full request path and query string and pass Hono's response status through. Serve `/assets/` files directly and return 404 for missing files under that prefix. Serve `index.html` for client routes such as `/palette`.
+If extraction fails, retry with the same digest and platform in another fresh directory. Stage and verify the contents of `"$site"` before activating the release at the CDN site root. Route same-origin `/api/` requests to Hono before applying the SPA fallback. Preserve the full request path and query string and pass Hono's response status through. Serve `/assets/` files directly and return 404 for missing files under that prefix. Serve `index.html` for client routes such as `/palette`. [Staging and activation example](ci-cd/docs/pipeline-example.md#development-verification-and-production-promotion)
 
 Verify that opening or reloading `/palette` renders the chooser, `/api/palettes/aurora` returns JSON, `/api/palettes/missing` returns Hono's 404 and a missing file under `/assets/` returns 404.
 

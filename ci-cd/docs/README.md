@@ -47,7 +47,7 @@ Install workspace dependencies and tools once for the selected source SHA. Build
 | Lint                            | Workspace formatting, lint and type check results for the same SHA.                                                                                                                                                                                                                                                                            |
 | Test                            | Test results for the same SHA.                                                                                                                                                                                                                                                                                                                 |
 | Plan                            | A read-only JSON plan with app versions, contributing commits, the release commit subject and full message, and ordered Git tags. A `no-release` result completes the run before candidate creation.                                                                                                                                           |
-| Prepare the candidate           | Generate the planned Changesets input, verify the effective release list with `changeset status` and run `changeset version` in the existing release checkout. Verify the planned versions, app changelogs and unchanged lockfile. Commit with the exact release message. The candidate SHA identifies the input to every release image build. |
+| Prepare the candidate           | Use Changesets to assemble the releases in memory and verify each planned bump before applying it in the checkout. Verify app manifests and changelogs, the unchanged lockfile and the candidate’s modified paths. Commit with the exact release message and the source as its sole parent. Every release image builds from the candidate SHA. |
 | Build, push and verify images   | One image per affected app, built from the exact candidate. Push by digest, save the build receipt, attach a tag tied to the candidate SHA and verify the registry digest. The command returns the complete verified image list after every app succeeds.                                                                                      |
 | Publish Git refs                | One atomic push advances `main` or the selected hotfix branch from the verified source SHA and creates the planned annotated version tags. Each tag points directly to the candidate and records its app’s image repository and verified digest.                                                                                               |
 | Publish image aliases           | Per-app version aliases pointing to the verified digests. This registry step follows Git publication.                                                                                                                                                                                                                                          |
@@ -58,9 +58,11 @@ In the planned deployments, the API and Nuxt run their images. The Vite image pa
 
 ## Git publication
 
-The publication command uses the single configured push destination for `origin` for inspection and publication. The Git server must support atomic push and provide direct branch and tag refs. The update requires the branch to point to the original source and all planned version tag refs to be absent. The verified candidate has that source as its sole parent.
+The publication command uses the single configured push destination for `origin` for inspection and publication. Git applies the named remote’s transport settings, such as HTTP proxy and authentication method or custom upload-pack and receive-pack services. The atomic push uses only explicit leased updates for the selected branch and planned tags. The Git server must support atomic push and provide direct branch and tag refs. The update requires the branch to point to the original source and all planned version tag refs to be absent. The verified candidate has that source as its sole parent.
 
 Hotfix publication requires the runner’s protected attempt context, with the pinned base tag object, expected candidate SHA and independent branch binding for the app and patch version. The publisher checks the selected branch, first-parent lineage and base tag against the verified release. Keep the published base and earlier version tags immutable on the server. The atomic push updates only the selected branch and its new version tag. [Explicit hotfix release](pipeline-example.md#explicit-hotfix-release)
+
+For a fresh hotfix push, the runner supplies the current protected ownership file with `--hotfix-owners` and holds the lock shared with maintenance ownership changes. The publisher checks current ownership for the exact app and target patch immediately before the push. Verified prior Git publication permits repair of that attempt’s exact image aliases using its saved protected context. [Runner ownership and recovery](pipeline-example.md#explicit-hotfix-release)
 
 After each push attempt, the publisher reads the remote refs again. It confirms publication when the candidate is on the selected branch’s first-parent history and every planned tag points directly to that candidate with its verified image digest. This check also lets a retry recognize a completed publication after later commits advance the branch.
 
@@ -80,7 +82,9 @@ Find the protected publication with `status: completed` and a `candidateSha` mat
 
 Enforce immutable version tags in the registry or assign one authorized writer per alias and serialize every attempt across inspection, update and retry. Keep the saved preparation and verified image results, candidate checkout, trusted build receipts and candidate image tags available for retries.
 
-The publication command verifies the saved results and reads back the Git release before inspecting version aliases. It uses the exact manifest version for each alias, including the hotfix suffix. An existing alias with the verified digest counts as published. When the registry confirms an alias is missing, the publisher tags the existing digest and reads the alias back, including when the write response is lost. A conflicting digest or an inconclusive lookup stops the release. Before returning success, the publisher checks that every candidate tag and version alias resolves to the digest recorded in its Git tag.
+After verifying the saved results and inspecting the Git remote, the publication command checks every planned version alias before a fresh push. Each alias must be absent or resolve to the verified digest. A conflicting digest or an inconclusive lookup stops the attempt before any Git refs or aliases are written.
+
+After confirming Git publication, including on retries, the command reads each alias again. It uses the exact manifest version for each alias, including the hotfix suffix. An existing alias with the verified digest counts as published. When the registry confirms an alias is missing, the publisher tags the existing digest and reads the alias back, including when the write response is lost. A conflicting digest or an inconclusive lookup stops the release. Before returning success, the publisher checks that every candidate tag and version alias resolves to the digest recorded in its Git tag.
 
 ## Failure and retry behavior
 
@@ -88,5 +92,23 @@ The publication command verifies the saved results and reads back the Git releas
 - **An image build, push or digest check fails.** Retry the image command using the same checkout, preparation JSON, source SHA, registry namespace and receipt directory. The command uses retained receipts to verify existing tags and resume incomplete work. A missing receipt for an existing tag or a conflicting digest blocks verification.
 - **The selected branch advances before publication.** When the release is absent, replan the full still-unreleased range at the new tip. Install and build for that revision, then run lint and test in parallel before preparing its candidate.
 - **A Git push is rejected or its response is interrupted.** The publisher inspects the remote for the saved attempt. A retry returns the confirmed result for the matching candidate and tags. A partial or conflicting ref set stops publication.
-- **Image version alias publication stops partway.** Rerun `ci-cd:release:publish` with the same saved results, candidate checkout, source SHA, registry namespace and receipts. For a hotfix, reuse the selected branch and protected attempt context. The publisher recognizes the completed Git release even after the branch advances, skips matching aliases and creates missing ones from the original registry digests. This retry requires zero builds or blob uploads.
+- **Image version alias publication stops partway.** Rerun `ci-cd:release:publish` with the same saved results, candidate checkout, source SHA, registry namespace and receipts. The publisher recognizes the completed Git release even after the branch advances, skips matching aliases and creates missing ones from the original registry digests. This retry requires zero builds or blob uploads. [Hotfix retry sequence](#resume-a-published-hotfix)
 - **A deployment fails.** Retry with the same published version and digest. Production still requires manual promotion.
+
+### Resume a published hotfix
+
+Use the retained disposable checkout at the preparation result’s `preparationDir`, with `origin` fetching from the same repository used for publication. Use the saved `candidate_sha` from the protected attempt, the original `source_sha` and full maintenance branch `source_ref` from the runner, and the original preparation, verified image manifest, protected attempt, registry namespace and receipt paths. Run the following with the runner’s Git and registry credentials.
+
+```sh
+(
+  set -eu
+  git switch --detach "$candidate_sha"
+  git fetch --atomic --tags origin "$source_ref:$source_ref"
+  pnpm --silent run ci-cd:release:publish "$preparation_path" "$verified_images_path" \
+    --source-sha "$source_sha" --source-ref "$source_ref" \
+    --hotfix-context "$attempt_path" \
+    --registry-namespace "$registry_namespace" --receipt-dir "$receipt_dir"
+)
+```
+
+The explicit refspec refreshes the local maintenance branch together with the tags. A tag-only fetch leaves that branch at the old source, so first-parent validation rejects the published tag. Preserve the saved source SHA even when the branch has advanced. If the fetch reports a ref conflict, stop and investigate the checkout and remote. The publisher verifies the selected branch, exact candidate and annotated tag on the remote before it repairs the alias from the original digest.

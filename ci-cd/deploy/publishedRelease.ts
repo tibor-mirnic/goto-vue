@@ -138,11 +138,16 @@ export const readPublishedRelease = (path: string) => {
   if (!Array.isArray(input.images) || input.images.length === 0)
     throw new Error('Expected at least one published image.');
   const apps = new Set<string>();
+  const directories = new Set<string>();
   let registryNamespace: string | undefined;
   const images = input.images.map((entry: unknown) => {
     const { registryNamespace: namespace, ...image } = readImage(entry, candidateSha);
     if (apps.has(image.packageName)) throw new Error(`Duplicate app ${image.packageName} in the publication.`);
+    if (directories.has(image.directory)) {
+      throw new Error(`Duplicate deployment directory ${JSON.stringify(image.directory)} in the publication.`);
+    }
     apps.add(image.packageName);
+    directories.add(image.directory);
     registryNamespace ??= namespace;
     if (registryNamespace !== namespace) throw new Error('Published images must share one registry namespace.');
     return image;

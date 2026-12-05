@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { formatReleaseTag, parseReleaseTagAnnotation } from './evidence.ts';
+import { formatReleaseTag, parseReleaseTagAnnotation, readHotfixImpactPolicy } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
 import type { HotfixTagEvidence, HotfixVersionPlan } from './hotfixPlan.ts';
 import { parseHotfixVersion } from './hotfixVersions.ts';
@@ -17,6 +17,7 @@ export type PublicationRelease = Pick<VerifiedRelease, 'sourceSha' | 'candidateS
     'branchRef' | 'baseTag' | 'baseTagSha' | 'baseSha' | 'packageName' | 'baseVersion' | 'version'
   >;
   priorHotfixTags?: readonly HotfixTagEvidence[];
+  publishedHotfixTagSha?: string;
   images: readonly Pick<VerifiedRelease['images'][number], 'repository' | 'digest'>[];
 };
 type Options = { cwd: string; remote?: string };
@@ -43,6 +44,32 @@ const readRemote = (git: Git, remote: string, action: string, ...args: string[])
     // Git errors can include a URL carrying credentials.
     throw new Error(`Could not ${action} for Git remote ${JSON.stringify(remote)}.`);
   }
+};
+
+const readTransportConfig = (git: Git, remote: string, address: string) => {
+  const prefix = `remote.${remote}.`;
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let entries: string;
+  try {
+    entries = git(
+      'config',
+      '--null',
+      '--get-regexp',
+      `^${escapedPrefix}(uploadpack|receivepack|proxy|proxyauthmethod|serveroption|vcs)$`
+    );
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause : undefined;
+    if (cause instanceof Error && 'status' in cause && cause.status === 1) return [];
+    throw new Error(`Could not read the transport settings for Git remote ${JSON.stringify(remote)}.`);
+  }
+  // Copy values in config order so Git keeps its rules for repeated settings and empty overrides.
+  return entries
+    .split('\0')
+    .filter(Boolean)
+    .map((entry) => {
+      const separator = entry.indexOf('\n');
+      return [`remote.${address}.${entry.slice(prefix.length, separator)}`, entry.slice(separator + 1)] as const;
+    });
 };
 
 const readRemoteRefs = (git: TransportGit, address: string, refs: readonly string[]) => {
@@ -81,16 +108,18 @@ const verifyTag = (
   if (git('cat-file', '-t', sha).trim() !== 'tag') {
     throw new Error(`Remote tag ${name} must be annotated.`);
   }
-  const [header, ...annotation] = git('cat-file', 'tag', sha).split('\n\n');
+  const [header, ...paragraphs] = git('cat-file', 'tag', sha).split('\n\n');
   const [object, type, tag] = header.split('\n');
   if (object !== `object ${candidateSha}` || type !== 'type commit') {
     throw new Error(`Remote tag ${name} must point directly to candidate ${candidateSha}.`);
   }
   if (tag !== `tag ${name}`) throw new Error(`Remote tag ${name} must match its annotated tag object's name.`);
-  const actual = parseReleaseTagAnnotation(annotation.join('\n\n'));
+  const annotation = paragraphs.join('\n\n');
+  const actual = parseReleaseTagAnnotation(annotation);
   if (actual?.repository !== image.repository || actual.digest !== image.digest) {
     throw new Error(`Remote tag ${name} must contain the verified image ${image.repository}@${image.digest}.`);
   }
+  return annotation;
 };
 
 const inspectPublication = (
@@ -111,7 +140,7 @@ const inspectPublication = (
     transportEnvironment: NodeJS.ProcessEnv;
   }
 ): Inspection => {
-  const { sourceSha, candidateSha, hotfix, priorHotfixTags = [] } = release;
+  const { sourceSha, candidateSha, hotfix, priorHotfixTags = [], publishedHotfixTagSha } = release;
   const branchRef = hotfix?.branchRef ?? mainRef;
   const tagRefs = release.gitTags.map((tag) => `refs/tags/${tag}`);
   const baseRefs = hotfix
@@ -135,6 +164,9 @@ const inspectPublication = (
     const version = hotfix.version && parseHotfixVersion(hotfix.version);
     if (!version || priorHotfixTags.length !== version.counter - 1) {
       throw new Error(`Hotfix ${hotfix.version} requires its verified prior hotfix tags.`);
+    }
+    if (publishedHotfixTagSha && snapshot.get(tagRefs[0]) !== publishedHotfixTagSha) {
+      throw new Error(`Remote published hotfix tag ${release.gitTags[0]} must match the verified hotfix tag object.`);
     }
     for (const [index, { name, objectSha }] of priorHotfixTags.entries()) {
       const expected = formatReleaseTag(hotfix.packageName, `${version.targetVersion}-hotfix.${index + 1}`);
@@ -213,7 +245,10 @@ const inspectPublication = (
       const name = release.gitTags[index];
       const sha = snapshot.get(ref);
       if (!sha) throw new Error(`Remote release candidate ${candidateSha} is missing planned tag ${name}.`);
-      verifyTag(reader, sha, name, candidateSha, release.images[index]);
+      const annotation = verifyTag(reader, sha, name, candidateSha, release.images[index]);
+      if (hotfix && readHotfixImpactPolicy(annotation, name) === 'historical' && !publishedHotfixTagSha) {
+        throw new Error(`Fetch the selected branch and its release tags together to verify historical hotfix ${name}.`);
+      }
     }
     return { status: 'completed', branchRef, branchSha };
   } finally {
@@ -244,18 +279,22 @@ export const openPublicationRemote = ({ cwd, remote = 'origin' }: Options) => {
   const id = randomUUID();
   const address = `goto-publication-${id}`;
   const alias = `goto-publication:${id}`;
-  // Pin the resolved URL and use a remote without tracking refspecs or mirror settings.
+  // Pin the resolved URL and copy only the named remote's transport settings.
+  const config = [
+    [`url.${pushUrl}.insteadOf`, alias],
+    [`remote.${address}.url`, alias],
+    [`remote.${address}.pushurl`, alias],
+    ...readTransportConfig(git, remote, address)
+  ];
   const configIndex = Number(environment.GIT_CONFIG_COUNT ?? '0');
-  const transportEnvironment = {
+  const transportEnvironment: NodeJS.ProcessEnv = {
     ...environment,
-    GIT_CONFIG_COUNT: String(configIndex + 3),
-    [`GIT_CONFIG_KEY_${configIndex}`]: `url.${pushUrl}.insteadOf`,
-    [`GIT_CONFIG_VALUE_${configIndex}`]: alias,
-    [`GIT_CONFIG_KEY_${configIndex + 1}`]: `remote.${address}.url`,
-    [`GIT_CONFIG_VALUE_${configIndex + 1}`]: alias,
-    [`GIT_CONFIG_KEY_${configIndex + 2}`]: `remote.${address}.pushurl`,
-    [`GIT_CONFIG_VALUE_${configIndex + 2}`]: alias
+    GIT_CONFIG_COUNT: String(configIndex + config.length)
   };
+  for (const [index, [key, value]] of config.entries()) {
+    transportEnvironment[`GIT_CONFIG_KEY_${configIndex + index}`] = key;
+    transportEnvironment[`GIT_CONFIG_VALUE_${configIndex + index}`] = value;
+  }
   const withTransportEnvironment = (overrides: NodeJS.ProcessEnv): TransportGit => {
     const run = gitIn(cwd, { ...transportEnvironment, ...overrides });
     return (action, ...args) => readRemote(run, remote, action, ...args);

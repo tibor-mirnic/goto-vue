@@ -13,11 +13,11 @@ After verifying the local Compose stack, run `pnpm exec vp run ready` to check t
 
 ## Rehearse a release locally
 
-The rehearsal runs the release CLI against a disposable Git remote and a local registry. The image rehearsal exercises candidate preparation, image recovery and runtime checks. The publication rehearsals exercise Git publication, image version aliases and recovery for stable releases and hotfixes. The delivery rehearsal follows a completed release through development and production.
+The rehearsal runs the release CLI against a disposable Git remote and a local registry. The smoke scenario exercises the reviewed revision’s package scripts and Dockerfiles. The image rehearsal exercises candidate preparation, image recovery and runtime checks. The publication rehearsals exercise Git publication, image version aliases and recovery for stable releases and hotfixes. The delivery rehearsal follows a completed release through development and production.
 
 ### Prerequisites
 
-Use a full clone containing `a3c5a95dfc22692e04960dddf78f3c25491848b6` and its first-parent history. The rehearsal runs the release CLI from your working checkout. The fixed source supplies the three app Dockerfiles and, with the original app onboarding baseline, produces version `0.1.0` for all three apps. Use the project’s Node.js and pnpm versions. [Workspace setup](../../../README.md#first-checkout)
+Use a full clone and the project’s Node.js and pnpm versions. The `images`, `stable`, `hotfix` and `delivery` scenarios require `a3c5a95dfc22692e04960dddf78f3c25491848b6` and its first-parent history. They run the release CLI from your working checkout against this fixed source, which supplies three app Dockerfiles and produces version `0.1.0` for each app with the original onboarding baseline. [Workspace setup](../../../README.md#first-checkout)
 
 Use a local Docker engine, Docker Buildx with a `docker-container` builder that can push by digest, `crane` v0.22.1 on `PATH`, and `curl` and `tar`. Allow network access to download public base images and the pinned package dependencies. [Crane v0.22.1 downloads](https://github.com/google/go-containerregistry/releases/tag/v0.22.1) · [Image command and runner prerequisites](../../docs/pipeline-example.md)
 
@@ -61,6 +61,24 @@ pnpm --silent run ci-cd:release:rehearse \
 ```
 
 The rehearsal prepares a candidate in a temporary checkout. The image stage archives that commit as its temporary build context, so host dependencies and generated output stay out of the build. The interruption and retry sequence reuses the candidate, registry namespace and receipt directory.
+
+### Smoke test the reviewed revision
+
+Use the local registry and builder above with a new empty evidence directory. Run from a checkout containing the smoke runner. `--revision` defaults to `HEAD` and selects the committed code to exercise.
+
+```sh
+smoke_evidence_dir=$(mktemp -d "${TMPDIR:-/tmp}/goto-smoke-evidence.XXXXXX")
+pnpm --silent run ci-cd:release:rehearse \
+  --scenario smoke \
+  --revision "$(git rev-parse HEAD)" \
+  --registry "$registry" \
+  --builder "$builder" \
+  --evidence-dir "$smoke_evidence_dir"
+```
+
+The smoke runner starts a disposable checkout and a bare Git origin from the selected revision and its reachable tags. The checkout installs its own dependencies with `pnpm install --frozen-lockfile` and runs `ci-cd:plan`, `ci-cd:release`, `ci-cd:release:images` and `ci-cd:release:publish` from its own `package.json`. If the plan omits a deployable app, the runner adds a comment to that app’s `Dockerfile.dockerignore`, retaining the effective ignore rules. It commits the fixture change on disposable `main` and replans from that commit. The image stage builds every proposed app with its committed Dockerfile. The runner checks the published branch and annotated tags in the local origin and hashes each registry manifest fetched by candidate tag, version alias and digest.
+
+`smoke-revisions.json` records the reviewed, source and candidate commits and trees, the paths changed in any fixture source commit, and the Git objects shared by the reviewed and candidate trees for the release scripts, lockfile and app Dockerfiles. `smoke-commands.json` records the checkout, arguments, starting commit and exit status of each `pnpm` command. The `.stdout` and `.stderr.log` files retain the command results. `smoke-git.json` and `smoke-registry-digests.json` retain the verification results. A successful run prints the completed release JSON. The runner removes the disposable checkout and origin on exit and leaves the evidence for inspection.
 
 ### Read the image rehearsal evidence
 
@@ -114,6 +132,8 @@ pnpm --silent run ci-cd:release:rehearse \
 
 The fixture publishes the stable base `@goto/vite-app-0.1.0` and selects `refs/heads/support/field-reports` to release `0.1.1-hotfix.1` and `0.1.1-hotfix.2`. The runner captures the base tag and its object SHA in `hotfix-selection.json`. Its `activeBranches` array binds `@goto/vite-app` and target version `0.1.1` to the selected branch. For your own checkout, use the verified tag object ID from `git rev-parse 'refs/tags/@goto/vite-app-0.1.0^{tag}'` and the authorized branch mapping when writing that protected context.
 
+The rehearsal changes the separate current ownership file after preparing the first attempt. `hotfix-reassigned-publish` records the rejected fresh publication before ownership returns to the selected branch.
+
 Pass the context file, trusted branch ref and exact source commit to the preparation command.
 
 ```sh
@@ -123,19 +143,9 @@ pnpm --silent run ci-cd:release \
   --hotfix-context "$selection_path"
 ```
 
-After preparation, add the candidate SHA from the detached `HEAD` to a protected copy of the context. Pass that attempt file to both the image and publication commands. If Git publication succeeds before an alias write fails, keep the candidate checked out. Refresh the maintenance branch and tags, then rerun publication with the original source SHA, attempt context, preparation JSON, verified image JSON and receipts. [Trusted attempt and pipeline example](../../docs/pipeline-example.md#explicit-hotfix-release)
+After preparation, add the candidate SHA from the detached `HEAD` to a protected copy of the context. Pass that attempt file to both the image and publication commands. When a version alias write fails after Git publication succeeds, the rehearsal shows the failure after fetching only the published tag. It then refreshes the selected branch and tags together before running the saved publication again. [Trusted attempt and pipeline example](../../docs/pipeline-example.md#explicit-hotfix-release) · [Hotfix retry sequence](../../docs/README.md#resume-a-published-hotfix)
 
-```sh
-git fetch --tags origin refs/heads/support/field-reports:refs/heads/support/field-reports
-pnpm --silent run ci-cd:release:publish "$preparation_path" "$verified_images_path" \
-  --source-sha "$source_sha" \
-  --source-ref refs/heads/support/field-reports \
-  --hotfix-context "$attempt_path" \
-  --registry-namespace "$registry_namespace" \
-  --receipt-dir "$receipt_dir"
-```
-
-`hotfix-interrupted-git.json` captures the first published Git tag while its alias is missing. `hotfix-1-retry.tools.log` records just the missing alias write. The competing branch checks use `refs/heads/alternative-repair` and record empty stdout for the selection and publication failures. `hotfix-1-publication.json` and `hotfix-2-publication.json` record the exact tag objects, annotations and Docker pulls.
+`hotfix-interrupted-git.json` captures the first published Git tag while its alias is missing. `hotfix-1-retry-checkout.json` records the original branch tip after the tag-only fetch and the refreshed tip before repair. `hotfix-1-retry.tools.log` records just the missing alias write. The competing branch checks use `refs/heads/alternative-repair` and record empty stdout for the selection and publication failures. `hotfix-1-publication.json` and `hotfix-2-publication.json` record the exact tag objects, annotations and Docker pulls.
 
 To merge the fixes forward, cherry-pick the source fix commits onto `main` in order. The generated release commits with their version fields and changelogs stay in the maintenance branch history. The rehearsal cherry-picks the Vite tab title and page description fixes, verifies that `main` still declares `0.1.0`, and runs the regular stable release on `main` to calculate and publish `0.1.1`. The final tag, pulls and rendered build artifact are in `hotfix-forward-publication.json` and `hotfix-forward.index.html`. `hotfix-summary.json` records the publications and cherry-pick commits.
 
@@ -155,6 +165,8 @@ pnpm --silent run ci-cd:release:rehearse \
 ```
 
 The scenario delivers the stable release of all three apps, then promotes a Vite-only hotfix. It occupies the development Nuxt port to force a partial deployment and records the failure in `delivery-partial.json`. After freeing the port, it reruns `docker compose up -d --no-deps --force-recreate nuxt` with the same project, env file and publication, keeping the healthy Hono container. The runner simulates manual production approval locally and requires matching evidence from successful development. The Vite hotfix keeps both runtime services in place.
+
+The hotfix first stops after copying only `index.html` to the stage. The next attempt stops after creating the temporary link to the verified stage, before renaming it into place. After each fault, the rehearsal reads back the stable origin and probes its page and asset. It then retries the same digest and platform, verifies the new origin, and repeats the delivery to check that the verified directory stays active. See `delivery-vite-retries.json` for the active directories and probe results.
 
 To trace an app tag after the disposable Git remote is removed, find it by `tags[].gitTag` in the retained `hotfix-base-publication.json` or `hotfix-1-publication.json` and read the recorded candidate and annotation there. Match the candidate commit to `candidateSha` in `*-prepare.stdout` and the successful publication output (`hotfix-base-publish.stdout` or `hotfix-1-retry.stdout`, with `status: completed`). In that publication, select the entry with the same `gitTag` and match its `repository@digest` to the annotation's `Image:` line. [Inspect a published Git tag](../../docs/README.md#trace-a-published-release)
 
@@ -301,12 +313,11 @@ image_sha=$(candidate_field candidateSha)
 check_candidate "$image_sha"
 ```
 
-To inspect the image build context in the disposable reproduction, archive the full repository tree at `image_sha`. This includes the versioned manifests and excludes ignored output left by source validation. The image stage uses the extracted repository root as the Docker context and selects `<directory>/Dockerfile` for each returned app. [App Dockerfiles and local image builds](../../docs/local-stack.md)
+To inspect the committed build inputs in the disposable reproduction, list the files and modes in the repository tree at `image_sha`. Read individual blobs directly from that commit. The image stage materializes those committed inputs at the Docker context root and selects `<directory>/Dockerfile` for each returned app. [App Dockerfiles and local image builds](../../docs/local-stack.md)
 
 ```sh
-git archive --format=tar --output="$handoff_dir/context.tar" "$image_sha"
-mkdir "$handoff_dir/context"
-tar -xf "$handoff_dir/context.tar" -C "$handoff_dir/context"
+git ls-tree -r "$image_sha"
+git cat-file blob "$image_sha:apps/vite/package.json"
 ```
 
 ### Verify the candidate and refs

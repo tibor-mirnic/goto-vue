@@ -17,11 +17,29 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assembleReleasePlan } from '@changesets/assemble-release-plan';
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
 import * as release from '../../release.ts';
+import { applyCandidateChangesets } from '../changesets.ts';
+import { inspectTrustedHotfix } from '../hotfixContext.ts';
 import { createHotfixReleasePlan } from '../hotfixPlan.ts';
-import { createReleaseCandidate } from '../preparation.ts';
+import { selectStableRelease } from '../plan.ts';
+import { createReleaseCandidate, prepareStableRelease } from '../preparation.ts';
+
+vi.mock('@changesets/assemble-release-plan', async (importOriginal) => {
+  const native = await importOriginal<typeof import('@changesets/assemble-release-plan')>();
+  return {
+    ...native,
+    assembleReleasePlan: vi.fn(native.assembleReleasePlan).mockImplementation((...args) => {
+      const result = native.assembleReleasePlan(...args);
+      // Snapshot entries must go to application with their native versions intact.
+      if (args[4]) result.releases.forEach((entry) => Object.freeze(entry));
+      return result;
+    })
+  };
+});
+vi.mock('../changesets.ts', { spy: true });
 
 const backend = '@sample/backend';
 const frontend = '@sample/frontend';
@@ -45,8 +63,7 @@ Job status and retry history.
 const oldReleaseEntry = oldChangelog.slice(oldChangelog.indexOf('## 1.2.3'));
 const configFile = '.changeset/config.json';
 const mainRef = 'refs/heads/main';
-const changesetsPackage = 'node_modules/@changesets/cli';
-const installedChangesets = fileURLToPath(new URL(`../../../${changesetsPackage}`, import.meta.url));
+const formatterPackage = 'node_modules/vite-plus';
 const installedFormatter = fileURLToPath(new URL('../../../node_modules/vite-plus', import.meta.url));
 let fixture: string;
 let cwd: string;
@@ -89,12 +106,14 @@ const fixturePlan = async ({
   fixed = [],
   existingInput,
   versionFixture = false,
-  existingChangelog = oldChangelog
+  existingChangelog = oldChangelog,
+  backendVersion = '1.2.3'
 }: {
   fixed?: string[][];
   existingInput?: { path: string; content: string };
   versionFixture?: boolean;
   existingChangelog?: string;
+  backendVersion?: string;
 } = {}) => {
   write('package.json', JSON.stringify({ name: 'sample-workspace', private: true }));
   write('pnpm-workspace.yaml', 'packages: [apps/*, packages/*]\n');
@@ -110,14 +129,15 @@ const fixturePlan = async ({
   );
   write('.changeset/README.md', 'Release notes live in this directory.\n');
   if (existingInput) write(existingInput.path, existingInput.content);
-  manifest(backendManifest, backend, '1.2.3', { [shared]: 'workspace:*' });
+  manifest(backendManifest, backend, backendVersion, { [shared]: 'workspace:*' });
   manifest(frontendManifest, frontend, '2.1.4', { [shared]: 'workspace:*' });
   manifest(sharedManifest, shared, '0.3.0');
   if (versionFixture) {
     manifest(unaffectedManifest, '@sample/scheduler', '4.2.0');
     write(backendChangelog, existingChangelog);
     write('pnpm-lock.yaml', 'lockfileVersion: 9.0\n');
-    symlinkSync(installedFormatter, join(cwd, 'node_modules/vite-plus'), 'dir');
+    mkdirSync(join(cwd, 'node_modules'), { recursive: true });
+    symlinkSync(installedFormatter, join(cwd, formatterPackage), 'dir');
   }
   const onboardingSha = commit('build: establish a workspace');
 
@@ -126,7 +146,8 @@ const fixturePlan = async ({
   write('apps/queue-runner/src/worker.ts', 'retry empty jobs');
   const sourceSha = commit(versionFixture ? 'feat: retry `idle` jobs' : 'feat: retry empty jobs');
   git(cwd, 'tag', 'onboarding', onboardingSha);
-  return release.createReleasePlan({ cwd, sourceSha, onboardingSha });
+  const stable = await selectStableRelease({ cwd, sourceSha, onboardingSha });
+  return { sourceSha, onboardingSha, stable };
 };
 
 const snapshot = () => ({
@@ -148,9 +169,6 @@ beforeEach(() => {
   cwd = join(fixture, 'caller');
   mkdirSync(cwd);
   git(cwd, 'init', '-qb', 'main');
-  const changesets = join(cwd, changesetsPackage);
-  mkdirSync(dirname(changesets), { recursive: true });
-  symlinkSync(installedChangesets, changesets, 'dir');
   installerLog = join(fixture, 'package-manager.log');
   vi.stubEnv('RELEASE_FIXTURE_INSTALL_LOG', installerLog);
   const bin = join(fixture, 'bin');
@@ -172,14 +190,16 @@ afterEach(() => {
 });
 
 const hotfixBranch = 'refs/heads/customer-recovery';
-const stableBaseTag = `${backend}-v1.2.4`;
-const activeHotfixBranches = [{ packageName: backend, targetVersion: '1.2.5', branchRef: hotfixBranch }];
+const stableBaseVersion = '1.2.3';
+const stableBaseTag = `${backend}-v${stableBaseVersion}`;
+const targetVersion = '1.2.4';
+const activeHotfixBranches = [{ packageName: backend, targetVersion, branchRef: hotfixBranch }];
 const imageAnnotation = `Image: registry.example/team/backend@sha256:${'a'.repeat(64)}`;
 
 const startHotfix = async () => {
-  await fixturePlan({ versionFixture: true });
-  manifest(backendManifest, backend, '1.2.4', { [shared]: 'workspace:*' });
-  const baseSha = commit(`chore: release 1 app\n\n${backend}:v1.2.4`);
+  await fixturePlan({ versionFixture: true, backendVersion: '1.2.2' });
+  manifest(backendManifest, backend, stableBaseVersion, { [shared]: 'workspace:*' });
+  const baseSha = commit(`chore: release 1 app\n\n${backend}:v${stableBaseVersion}`);
   git(cwd, 'tag', '-a', stableBaseTag, '-m', imageAnnotation, baseSha);
   git(cwd, 'switch', '-qc', 'customer-recovery');
   git(cwd, 'branch', '-D', 'main');
@@ -198,23 +218,54 @@ const hotfixOptions = (sourceSha: string) => {
   return { cwd, plan: createHotfixReleasePlan({ cwd, ...hotfix }), hotfix };
 };
 
-test('prepares hotfix .1 and .2 with installed Changesets in the same checkout', async () => {
+test('prepares and retries native hotfix snapshots through .10', { timeout: 60_000 }, async () => {
   await startHotfix();
+  const assemble = vi.mocked(assembleReleasePlan);
+  const apply = vi.mocked(applyCandidateChangesets);
+  const prepare = async (
+    options: ReturnType<typeof hotfixOptions>,
+    version: string,
+    oldVersion: string,
+    counter: number
+  ) => {
+    assemble.mockClear();
+    apply.mockClear();
+    const candidate = await createReleaseCandidate(options);
+    expect(assemble).toHaveBeenCalledTimes(1);
+    const [, , config, preState, snapshot] = assemble.mock.calls[0];
+    expect(snapshot).toEqual({ tag: `hotfix.${counter}` });
+    expect(config.snapshot).toEqual({ useCalculatedVersion: true, prereleaseTemplate: '{tag}' });
+    expect(preState).toBeUndefined();
+    const nativePlan = assemble.mock.results[0].value;
+    expect(nativePlan.releases).toEqual([
+      expect.objectContaining({ name: backend, type: 'patch', oldVersion, newVersion: version })
+    ]);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0][2].releasePlan).toBe(nativePlan);
+    expect(apply.mock.calls[0][2].snapshot).toBe(true);
+    if (!candidate || !('candidateSha' in candidate)) throw new Error('Expected a hotfix candidate.');
+    return candidate;
+  };
   const configPath = join(cwd, configFile);
   const config = readFileSync(configPath);
+  const inputs = readdirSync(join(cwd, '.changeset')).sort();
+  const readme = readFileSync(join(cwd, '.changeset/README.md'));
   chmodSync(configPath, 0o664);
   const baseTagSha = git(cwd, 'rev-parse', stableBaseTag);
-  for (const counter of [1, 2]) {
-    if (counter === 2) git(cwd, 'switch', '-q', 'customer-recovery');
+  const hotfixVersions: string[] = [];
+  let originalAttempt: Parameters<typeof inspectTrustedHotfix>[1] | undefined;
+  for (let counter = 1; counter <= 10; counter++) {
+    if (counter > 1) git(cwd, 'switch', '-q', 'customer-recovery');
     write('apps/queue-runner/src/worker.ts', `recover queued jobs ${counter}`);
     const subject = `fix: recover queued jobs ${counter}`;
     const sourceSha = commit(subject);
     if (counter === 2) git(cwd, 'switch', '-q', '--detach', sourceSha);
     const options = hotfixOptions(sourceSha);
-    const version = `1.2.5-hotfix.${counter}`;
+    const version = `${targetVersion}-hotfix.${counter}`;
+    const oldVersion = hotfixVersions[0] ?? stableBaseVersion;
+    hotfixVersions.unshift(version);
     const tag = `${backend}-${version}`;
-    const candidate = await createReleaseCandidate(options);
-    if (!candidate || !('candidateSha' in candidate)) throw new Error('Expected a hotfix candidate.');
+    const candidate = await prepare(options, version, oldVersion, counter);
     expect(candidate).toMatchObject({
       preparationDir: realpathSync(cwd),
       hotfix: { ...options.plan, candidateSha: candidate.candidateSha },
@@ -227,13 +278,20 @@ test('prepares hotfix .1 and .2 with installed Changesets in the same checkout',
     expect(git(cwd, 'rev-parse', '--symbolic-full-name', 'HEAD')).toBe('HEAD');
     expect(git(cwd, 'rev-parse', hotfixBranch)).toBe(sourceSha);
     expect(git(cwd, 'diff', '--name-only', sourceSha, 'HEAD')).toBe(`${backendChangelog}\n${backendManifest}`);
-    expect(git(cwd, 'show', `HEAD:${backendChangelog}`)).toContain(
-      `## ${version}\n\n### Patch Changes\n\n- ${subject}`
-    );
-    expect(git(cwd, 'show', `HEAD:${backendChangelog}`)).toContain(oldReleaseEntry.trimEnd());
+    const changelog = git(cwd, 'show', `HEAD:${backendChangelog}`);
+    const entries = [...changelog.matchAll(/^## (.+)$/gm)].map(([, entry]) => entry);
+    expect(entries).toEqual([...hotfixVersions, stableBaseVersion]);
+    for (const [index, heading] of hotfixVersions.entries()) {
+      expect(changelog).toContain(
+        `## ${heading}\n\n### Patch Changes\n\n- fix: recover queued jobs ${counter - index}`
+      );
+    }
+    expect(changelog).toContain(oldReleaseEntry.trimEnd());
     expect(JSON.parse(git(cwd, 'show', `HEAD:${backendManifest}`)).version).toBe(version);
     expect(git(cwd, 'rev-parse', stableBaseTag)).toBe(baseTagSha);
     expect(readFileSync(configPath)).toEqual(config);
+    expect(readdirSync(join(cwd, '.changeset')).sort()).toEqual(inputs);
+    expect(readFileSync(join(cwd, '.changeset/README.md'))).toEqual(readme);
     expect(statSync(configPath).mode & 0o777).toBe(0o664);
     expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
     expect(git(cwd, 'status', '--porcelain=v1')).toBe('');
@@ -241,21 +299,48 @@ test('prepares hotfix .1 and .2 with installed Changesets in the same checkout',
 
     if (counter === 1) {
       git(cwd, 'switch', '-q', '--detach', sourceSha);
-      await expect(createReleaseCandidate(options)).resolves.toEqual(candidate);
+      await expect(prepare(options, version, oldVersion, counter)).resolves.toEqual(candidate);
+      originalAttempt = { ...options.hotfix, baseTagSha, candidateSha: candidate.candidateSha };
     }
     git(cwd, 'update-ref', hotfixBranch, candidate.candidateSha, sourceSha);
     git(cwd, 'tag', '-a', tag, '-m', imageAnnotation, candidate.candidateSha);
   }
+  if (!originalAttempt) throw new Error('Expected a saved hotfix attempt.');
+  assemble.mockClear();
+  apply.mockClear();
+  expect(inspectTrustedHotfix(cwd, originalAttempt).plan).toMatchObject({
+    status: 'release',
+    version: `${targetVersion}-hotfix.1`,
+    candidateSha: originalAttempt.candidateSha
+  });
+  expect(assemble).not.toHaveBeenCalled();
+  expect(apply).not.toHaveBeenCalled();
+});
+
+test('prepares a hotfix without creating Changesets files or rewriting config', async () => {
+  await startHotfix();
+  const options = hotfixOptions(commitHotfix());
+  const paths = [join(cwd, '.changeset'), join(cwd, configFile)];
+  const earlier = new Date('2022-03-01T00:00:00Z');
+  for (const path of paths) utimesSync(path, earlier, earlier);
+  const before = snapshot();
+
+  await expect(createReleaseCandidate(options)).resolves.toHaveProperty('candidateSha');
+
+  const after = snapshot();
+  expect(after.inputs).toEqual(before.inputs);
+  expect(after.configFile).toEqual(before.configFile);
+  for (const path of paths) expect(statSync(path).mtimeMs).toBe(earlier.valueOf());
 });
 
 test.each([
-  ['baseTag', `${backend}-1.2.4`],
+  ['baseTag', `${backend}-${stableBaseVersion}`],
   ['baseTagSha', '1'.repeat(40)],
   ['baseSha', '2'.repeat(40)],
   ['branchRef', 'refs/heads/other-customer'],
   ['sourceSha', '3'.repeat(40)],
   ['packageName', frontend],
-  ['version', '1.2.5-hotfix.2'],
+  ['version', `${targetVersion}-hotfix.2`],
   ['candidateSha', '4'.repeat(40)]
 ])('rejects a changed hotfix plan field %s before generating input', async (field, value) => {
   await startHotfix();
@@ -287,14 +372,14 @@ test('rejects a checkout attached through a symbolic alias of the selected branc
   expect(snapshot()).toEqual(before);
 });
 
-test('checks the pinned hotfix base again before writing generated inputs', async () => {
+test('checks the pinned hotfix base again before writing release files', async () => {
   const baseSha = await startHotfix();
   const options = hotfixOptions(commitHotfix());
   const before = snapshot();
 
   await expect(
     createReleaseCandidate(options, (state, stage) => {
-      if (state === 'Starting' && stage === 'Changesets status') {
+      if (state === 'Starting' && stage === 'Changesets version') {
         git(cwd, 'tag', '-fa', stableBaseTag, '-m', `Verified release\n\n${imageAnnotation}`, baseSha);
       }
     })
@@ -307,7 +392,7 @@ test('checks the pinned hotfix base again before writing generated inputs', asyn
 test('returns verified no-release without changing the checkout or requiring the installed tools', async () => {
   const sourceSha = await startHotfix();
   const options = hotfixOptions(sourceSha);
-  unlinkSync(join(cwd, changesetsPackage));
+  unlinkSync(join(cwd, formatterPackage));
   const before = snapshot();
 
   await expect(createReleaseCandidate(options)).resolves.toEqual({
@@ -322,7 +407,7 @@ test('returns verified no-release without changing the checkout or requiring the
   expect(snapshot()).toEqual(before);
 });
 
-test('restores the config and removes generated inputs when Changesets hotfix versioning fails', async () => {
+test('leaves the checkout intact when the configured hotfix changelog module cannot load', async () => {
   await startHotfix();
   const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
   write(configFile, JSON.stringify({ ...config, changelog: './missing-changelog.cjs' }));
@@ -359,7 +444,7 @@ test('preserves a config concurrently replaced during hotfix versioning', async 
   const options = hotfixOptions(commitHotfix());
   const before = snapshot();
 
-  await expect(createReleaseCandidate(options)).rejects.toThrow('config.json changed during release preparation');
+  await expect(createReleaseCandidate(options)).rejects.toThrow('Fixture changelog stopped');
 
   expect(snapshot()).toEqual({
     ...before,
@@ -369,57 +454,34 @@ test('preserves a config concurrently replaced during hotfix versioning', async 
   expect(readdirSync(temporaryRoot)).toEqual([]);
 });
 
-test('checks the installed Changesets CLI in the existing main checkout with installers blocked', async () => {
-  const plan = await fixturePlan();
-  write('node_modules/install-marker', 'installed once');
-  const earlier = new Date('2022-03-01T00:00:00Z');
-  utimesSync(join(cwd, backendManifest), earlier, earlier);
-  const before = snapshot();
-  const report = vi.fn();
-  vi.stubEnv('NODE_COMPILE_CACHE', join(cwd, 'node-compile-cache'));
-  const prepared = await release.prepareReleaseCheckout({ cwd, plan }, report);
+const prepareStableCandidate = async (
+  { cwd, source, sourceRef }: { cwd: string; source: Awaited<ReturnType<typeof fixturePlan>>; sourceRef?: string },
+  report?: Parameters<typeof prepareStableRelease>[1]
+) => {
+  const stable =
+    source.stable.history.sourceSha === source.sourceSha
+      ? source.stable
+      : await selectStableRelease({ cwd, sourceSha: source.sourceSha, onboardingSha: source.onboardingSha });
+  return prepareStableRelease({ cwd, sourceRef, stable }, report);
+};
 
-  expect(prepared).toEqual({ preparationDir: realpathSync(cwd), sourceSha: plan.sourceSha });
-  const { preparationDir } = prepared!;
-  expect(git(preparationDir, 'rev-parse', 'HEAD')).toBe(plan.sourceSha);
-  expect(readFileSync(join(preparationDir, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
-  expect(JSON.parse(readFileSync(join(preparationDir, backendManifest), 'utf8')).version).toBe('1.2.3');
-  expect(JSON.parse(readFileSync(join(preparationDir, frontendManifest), 'utf8')).version).toBe('2.1.4');
-  expect(git(preparationDir, '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all')).toBe(
-    '?? .changeset/release-%40sample%2Fbackend.md\n?? .changeset/release-%40sample%2Ffrontend.md'
-  );
-  expect(report.mock.calls).toEqual([
-    ['Starting', 'release checkout'],
-    ['Completed', 'release checkout'],
-    ['Starting', 'Changesets status'],
-    ['Completed', 'Changesets status', [backend, frontend]]
-  ]);
-  expect(readdirSync(temporaryRoot)).toEqual([]);
-  expect(snapshot()).toEqual({
-    ...before,
-    status: '?? .changeset/release-%40sample%2Fbackend.md\n?? .changeset/release-%40sample%2Ffrontend.md',
-    inputs: [...before.inputs, 'release-%40sample%2Fbackend.md', 'release-%40sample%2Ffrontend.md']
-  });
-});
-
-test('reports a missing Changesets install in the checked workspace without falling back', async () => {
-  const plan = await fixturePlan();
-  unlinkSync(join(cwd, changesetsPackage));
+test('reports a missing Vite+ formatter without falling back or versioning files', async () => {
+  const source = await fixturePlan();
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    'The Changesets CLI is unavailable in the release workspace.'
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    'The Vite+ formatter is unavailable in the release workspace.'
   );
   expect(snapshot()).toEqual(before);
   expect(readdirSync(temporaryRoot)).toEqual([]);
 });
 
 test.each(['feature/palette', 'fix/palette'])('rejects attached %s even at the planned SHA', async (branch) => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan();
   git(cwd, 'switch', '-qc', branch);
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan, sourceRef: mainRef })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source, sourceRef: mainRef })).rejects.toThrow(
     'Release preparation requires main.'
   );
   expect(snapshot()).toEqual(before);
@@ -428,10 +490,10 @@ test.each(['feature/palette', 'fix/palette'])('rejects attached %s even at the p
 test.each(['refs/pull/42/merge', 'refs/heads/feature/palette', 'refs/heads/fix/palette'])(
   'rejects CI source %s even with an attached main checkout',
   async (sourceRef) => {
-    const plan = await fixturePlan();
+    const source = await fixturePlan();
     const before = snapshot();
 
-    await expect(release.prepareReleaseCheckout({ cwd, plan, sourceRef })).rejects.toThrow(
+    await expect(prepareStableCandidate({ cwd, source, sourceRef })).rejects.toThrow(
       `Received source ref "${sourceRef}"`
     );
     expect(snapshot()).toEqual(before);
@@ -439,107 +501,100 @@ test.each(['refs/pull/42/merge', 'refs/heads/feature/palette', 'refs/heads/fix/p
 );
 
 test('checks a detached main checkout using the supplied CI source ref and local main', async () => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan({ versionFixture: true });
   git(cwd, 'switch', '-q', '--detach');
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan, sourceRef: mainRef })).resolves.toEqual({
-    preparationDir: realpathSync(cwd),
-    sourceSha: plan.sourceSha
-  });
+  const result = await prepareStableCandidate({ cwd, source, sourceRef: mainRef });
+
+  expect(result).toMatchObject({ preparationDir: realpathSync(cwd), sourceSha: source.sourceSha });
+  expect(git(cwd, 'rev-parse', 'HEAD^')).toBe(source.sourceSha);
+  expect(git(cwd, 'rev-parse', '--symbolic-full-name', 'HEAD')).toBe('HEAD');
   const after = snapshot();
   expect(after.refs).toBe(before.refs);
-  expect(after.head).toEqual(before.head);
-  expect(after.index).toEqual(before.index);
-  expect(after.status).toContain('?? .changeset/release-%40sample%2Fbackend.md');
+  expect(after.status).toBe('');
 });
 
 test('rejects a detached HEAD without the CI source ref', async () => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan();
   git(cwd, 'switch', '-q', '--detach');
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
     'A detached main checkout needs sourceRef "refs/heads/main".'
   );
   expect(snapshot()).toEqual(before);
 });
 
 test.each(['missing', 'stale'])('rejects a detached main checkout when local main is %s', async (mode) => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan();
   git(cwd, 'switch', '-q', '--detach');
   if (mode === 'missing') git(cwd, 'branch', '-D', 'main');
   else git(cwd, 'branch', '-f', 'main', 'onboarding');
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan, sourceRef: mainRef })).rejects.toThrow(
-    'The initial checkout must provide a local main branch at the planned SHA for Changesets status.'
+  await expect(prepareStableCandidate({ cwd, source, sourceRef: mainRef })).rejects.toThrow(
+    'The initial checkout must provide a local main branch at the planned SHA.'
   );
   expect(snapshot()).toEqual(before);
 });
 
-test('rejects an ambiguous main ref', async () => {
-  const plan = await fixturePlan();
+test('uses the full main branch ref when a tag also has that name', async () => {
+  const source = await fixturePlan({ versionFixture: true });
   git(cwd, 'tag', 'main', 'onboarding');
-  const before = snapshot();
+  const tag = git(cwd, 'rev-parse', 'refs/tags/main');
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    'Changesets status requires an unambiguous local main branch.'
-  );
-  expect(snapshot()).toEqual(before);
+  await expect(prepareStableCandidate({ cwd, source })).resolves.toHaveProperty('candidateSha');
+
+  expect(git(cwd, 'rev-parse', `${mainRef}^`)).toBe(source.sourceSha);
+  expect(git(cwd, 'rev-parse', 'refs/tags/main')).toBe(tag);
 });
 
 test('rejects a clean main checkout when HEAD has moved since planning', async () => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan();
   write('README.md', 'Updated guide\n');
   const head = commit('docs: update the guide');
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    `Checkout HEAD ${head} does not match planned source ${plan.sourceSha}.`
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    `Checkout HEAD ${head} does not match planned source ${source.sourceSha}.`
   );
   expect(snapshot()).toEqual(before);
 });
 
 test.each(['staged', 'unstaged', 'untracked'])('rejects a main checkout with %s changes', async (dirty) => {
-  const plan = await fixturePlan();
+  const source = await fixturePlan();
   const untracked = '.changeset/local.md';
   if (dirty === 'untracked') write(untracked, 'Local release notes\n');
   else manifest(backendManifest, backend, '9.0.0');
   if (dirty === 'staged') git(cwd, 'add', backendManifest);
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
     'Release preparation requires a clean checkout.'
   );
   expect(snapshot()).toEqual(before);
   if (dirty === 'untracked') expect(readFileSync(join(cwd, untracked), 'utf8')).toBe('Local release notes\n');
 });
 
-test('rejects an extra workspace release from Changesets and removes only generated inputs', async () => {
-  const plan = await fixturePlan({ fixed: [[backend, shared]] });
+test('rejects an extra workspace release before writing candidate files', async () => {
+  const source = await fixturePlan({ fixed: [[backend, shared]] });
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    /Changesets status differs from the release plan[\s\S]*@sample\/shared/
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    /Changesets differs from the release plan[\s\S]*@sample\/shared/
   );
 
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(snapshot()).toEqual(before);
 });
 
-test.each(['currentVersion', 'proposedVersion'] as const)('rejects an incorrect planned %s', async (field) => {
-  const plan = await fixturePlan();
-  const mismatchedPlan = {
-    ...plan,
-    apps: plan.apps.map((app) =>
-      app.packageName === backend && app.bump !== null ? { ...app, [field]: '9.0.0' } : app
-    )
-  };
+test('rejects version changes to eligible apps from a fixed group before writing candidate files', async () => {
+  const source = await fixturePlan({ fixed: [[backend, frontend]] });
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan: mismatchedPlan })).rejects.toThrow(
-    /Changesets status differs from the release plan[\s\S]*Expected: @sample\/backend minor[^\n]*9\.0\.0[\s\S]*Actual: @sample\/backend minor 1\.2\.3 → 1\.3\.0/
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    /Changesets differs from the release plan[\s\S]*Expected: @sample\/backend minor 1\.2\.3 → 1\.3\.0[\s\S]*Actual: @sample\/backend minor 2\.1\.4 → 2\.2\.0/
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(snapshot()).toEqual(before);
@@ -548,32 +603,66 @@ test.each(['currentVersion', 'proposedVersion'] as const)('rejects an incorrect 
 test('rejects a preexisting patch even when it leaves the planned releases unchanged', async () => {
   const path = '.changeset/manual-fix.md';
   const content = `---\n"${backend}": patch\n---\n\nUpdate worker notes.\n`;
-  const plan = await fixturePlan({
+  const source = await fixturePlan({
     existingInput: { path, content }
   });
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    /Changesets status contains unexpected input[\s\S]*Actual changesets: manual-fix, /
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    'The checkout contains unexpected Changesets input: manual-fix.'
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(snapshot()).toEqual(before);
   expect(readFileSync(join(cwd, path), 'utf8')).toBe(content);
 });
 
-test('rejects preexisting release input at a generated path', async () => {
+test('rejects preexisting release input named after a legacy generated file', async () => {
   const path = '.changeset/release-%40sample%2Fbackend.md';
-  const plan = await fixturePlan({
+  const source = await fixturePlan({
     existingInput: {
       path,
       content: `---\n"${backend}": minor\n---\n\nfix: correct job status\n\nfeat: retry empty jobs\n`
     }
   });
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
-    `The source checkout already contains ${path}.`
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
+    'The checkout contains unexpected Changesets input: release-%40sample%2Fbackend.'
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
+});
+
+test('rejects an ignored empty Changesets input in the prerelease directory', async () => {
+  const source = await fixturePlan({ versionFixture: true });
+  const path = '.changeset/pre/local-notes.md';
+  const content = '---\n---\n\nLocal notes.\n';
+  write('.gitignore', `node_modules/\n/${path}\n`);
+  const sourceSha = commit('build: ignore local release notes');
+  write(path, content);
+  const before = snapshot();
+
+  await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).rejects.toThrow(
+    'The checkout contains unexpected Changesets input: pre/local-notes.'
+  );
+  expect(snapshot()).toEqual(before);
+  expect(readFileSync(join(cwd, path), 'utf8')).toBe(content);
+});
+
+test('preserves changelog history without attributing a new release to a removed Changesets file', async () => {
+  const source = await fixturePlan({ versionFixture: true });
+  const path = '.changeset/release-%40sample%2Fbackend.md';
+  write(path, `---\n"${backend}": patch\n---\n\nHistorical release input.\n`);
+  const historySha = commit('chore: record old Changesets input');
+  unlinkSync(join(cwd, path));
+  const sourceSha = commit('chore: remove old Changesets input');
+
+  await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).resolves.toHaveProperty(
+    'candidateSha'
+  );
+
+  const changelog = readFileSync(join(cwd, backendChangelog), 'utf8');
+  expect(changelog).toContain('### Minor Changes\n\n- fix: correct job status');
+  expect(changelog).toContain(oldReleaseEntry);
+  expect(changelog).not.toContain(historySha.slice(0, 7));
 });
 
 test.each([
@@ -581,34 +670,35 @@ test.each([
   { mode: 'exit', tag: 'next', initialVersions: { [backend]: '1.2.3', [frontend]: '2.1.4' }, changesets: [] }
 ])('rejects prerelease state in $mode mode before invoking Changesets', async (state) => {
   const path = '.changeset/pre.json';
-  const plan = await fixturePlan({ existingInput: { path, content: JSON.stringify(state) } });
+  const source = await fixturePlan({ existingInput: { path, content: JSON.stringify(state) } });
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source })).rejects.toThrow(
     `The source checkout contains prerelease state at ${path}.`
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
 });
 
 test('skips preparation when there is no release', async () => {
-  const plan = await fixturePlan();
-  const onboardingSha = plan.apps[0].baselineSha;
+  const source = await fixturePlan();
+  const onboardingSha = source.onboardingSha;
   const emptyPlan = await release.createReleasePlan({ cwd, sourceSha: onboardingSha, onboardingSha });
   const report = vi.fn();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan: emptyPlan }, report)).resolves.toBeNull();
-  await expect(release.versionReleaseCheckout({ cwd, plan: emptyPlan }, report)).resolves.toBeNull();
+  await expect(
+    prepareStableCandidate({ cwd, source: { ...source, sourceSha: onboardingSha } }, report)
+  ).resolves.toEqual(emptyPlan);
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(report).not.toHaveBeenCalled();
 });
 
-test('removes generated changesets when the installed CLI fails', async () => {
-  const plan = await fixturePlan();
+test('leaves the source checkout unchanged on invalid Changesets config', async () => {
+  const source = await fixturePlan();
   write(configFile, '{ invalid config }');
   const sourceSha = commit('build: change the release configuration');
   const before = snapshot();
 
-  await expect(release.prepareReleaseCheckout({ cwd, plan: { ...plan, sourceSha } })).rejects.toThrow(
-    /failed during Changesets status[\s\S]*Command failed:/
+  await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).rejects.toThrow(
+    'failed during Changesets version'
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(snapshot()).toEqual(before);
@@ -620,7 +710,7 @@ test.each([
 ])(
   'versions only the planned apps and verifies release evidence (detached: $detached)',
   async ({ detached, existingChangelog }) => {
-    const plan = await fixturePlan({ versionFixture: true, existingChangelog });
+    const source = await fixturePlan({ versionFixture: true, existingChangelog });
     if (detached) git(cwd, 'switch', '-q', '--detach');
     const before = snapshot();
     const lockfile = readFileSync(join(cwd, 'pnpm-lock.yaml'));
@@ -628,9 +718,9 @@ test.each([
     write('node_modules/install-marker', 'installed once');
     const report = vi.fn();
 
-    const result = await release.versionReleaseCheckout({ cwd: join(cwd, 'apps'), plan, sourceRef: mainRef }, report);
+    const result = await prepareStableCandidate({ cwd: join(cwd, 'apps'), source, sourceRef: mainRef }, report);
 
-    expect(result).toEqual({ preparationDir: realpathSync(cwd), sourceSha: plan.sourceSha });
+    expect(result).toMatchObject({ preparationDir: realpathSync(cwd), sourceSha: source.sourceSha });
     const preamble = existingChangelog.slice(0, existingChangelog.indexOf(oldReleaseEntry));
     expect(readFileSync(join(cwd, backendChangelog), 'utf8')).toBe(`${preamble}## 1.3.0
 
@@ -655,32 +745,35 @@ ${oldReleaseEntry}`);
     expect([unaffectedManifest, sharedManifest].map((path) => readFileSync(join(cwd, path)))).toEqual(unaffected);
     expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
     expect(readdirSync(temporaryRoot)).toEqual([]);
-    expect(snapshot()).toEqual({
-      ...before,
-      manifest: readFileSync(join(cwd, backendManifest)),
-      status: `M ${frontendManifest}\n M ${backendChangelog}\n M ${backendManifest}\n?? ${frontendChangelog}`
-    });
+    const after = snapshot();
+    expect(after.config).toEqual(before.config);
+    expect(after.configFile).toEqual(before.configFile);
+    expect(after.inputs).toEqual(before.inputs);
+    expect(after.status).toBe('');
+    expect(git(cwd, 'diff', '--name-only', source.sourceSha, 'HEAD').split('\n')).toEqual(
+      [backendChangelog, backendManifest, frontendChangelog, frontendManifest].sort()
+    );
     expect(report.mock.calls).toEqual([
       ['Starting', 'release checkout'],
       ['Completed', 'release checkout'],
-      ['Starting', 'Changesets status'],
-      ['Completed', 'Changesets status', [backend, frontend]],
       ['Starting', 'Changesets version', [backend, frontend]],
       ['Completed', 'Changesets version', [backend, frontend]],
       ['Starting', 'changelog formatting', [backend, frontend]],
       ['Completed', 'changelog formatting', [backend, frontend]],
       ['Starting', 'candidate verification', [backend, frontend]],
-      ['Completed', 'candidate verification', [backend, frontend]]
+      ['Completed', 'candidate verification', [backend, frontend]],
+      ['Starting', 'candidate commit', [backend, frontend]],
+      ['Completed', 'candidate commit', [backend, frontend]]
     ]);
 
-    const candidate = commit(plan.releaseCommitMessage!);
-    for (const tag of plan.gitTags) {
+    const candidate = git(cwd, 'rev-parse', 'HEAD');
+    for (const tag of result.gitTags) {
       git(cwd, 'tag', '-a', tag, '-m', `Image: registry.example.test/sample/app@sha256:${'a'.repeat(64)}`);
     }
     const next = await release.createReleasePlan({
       cwd,
       sourceSha: candidate,
-      onboardingSha: plan.apps[0].baselineSha
+      onboardingSha: source.onboardingSha
     });
     expect(next.status).toBe('no-release');
     expect(next.apps.map(({ currentVersion }) => currentVersion)).toEqual(['1.3.0', '2.1.5', '4.2.0']);
@@ -689,19 +782,42 @@ ${oldReleaseEntry}`);
 
 test.each([
   {
+    name: 'cross-app release notes before formatting',
+    stage: 'changelog formatting',
+    change: () =>
+      write(frontendChangelog, readFileSync(join(cwd, frontendChangelog), 'utf8') + '\n- feat: retry `idle` jobs\n'),
+    error: /apps\/front-office\/CHANGELOG\.md changed before changelog formatting/
+  },
+  {
     name: 'cross-app release notes',
     change: () =>
       write(frontendChangelog, readFileSync(join(cwd, frontendChangelog), 'utf8') + '\n- feat: retry `idle` jobs\n'),
-    error: /apps\/front-office\/CHANGELOG\.md/
+    error: /apps\/front-office\/CHANGELOG\.md changed after changelog formatting/
   },
   {
-    name: 'missing changelog history',
+    name: 'a missing planned version entry',
+    change: () =>
+      write(backendChangelog, readFileSync(join(cwd, backendChangelog), 'utf8').replace('## 1.3.0', '## 9.0.0')),
+    error: /apps\/queue-runner\/CHANGELOG\.md must contain exactly one entry for @sample\/backend 1\.3\.0/
+  },
+  {
+    name: 'a duplicate planned version entry with different notes',
     change: () =>
       write(
         backendChangelog,
-        readFileSync(join(cwd, backendChangelog), 'utf8').replace('- fix: record jobs that are waiting\n', '')
+        readFileSync(join(cwd, backendChangelog), 'utf8').replace('## 1.2.3', '## 1.3.0\n\n- Duplicate\n\n## 1.2.3')
       ),
-    error: /apps\/queue-runner\/CHANGELOG\.md/
+    error: /apps\/queue-runner\/CHANGELOG\.md must contain exactly one entry for @sample\/backend 1\.3\.0/
+  },
+  {
+    name: 'rewritten changelog history',
+    change: () =>
+      write(
+        backendChangelog,
+        readFileSync(join(cwd, backendChangelog), 'utf8').replace('jobs that are waiting', 'completed jobs')
+      ),
+    error:
+      /apps\/queue-runner\/CHANGELOG\.md must preserve its existing content and place the new entry before older versions/
   },
   {
     name: 'a wrong planned version',
@@ -734,21 +850,16 @@ test.each([
     name: 'a changelog file-mode change',
     change: () => chmodSync(join(cwd, frontendChangelog), 0o755),
     error: /apps\/front-office\/CHANGELOG\.md/
-  },
-  {
-    name: 'an unconsumed changeset',
-    change: () => write('.changeset/release-%40sample%2Fbackend.md', 'unconsumed changeset'),
-    error: /\.changeset\/release-%40sample%2Fbackend\.md/
   }
-])('rejects $name during candidate verification', async ({ setup, change, error }) => {
-  const plan = await fixturePlan({ versionFixture: true });
+])('rejects $name during preparation', async ({ setup, stage = 'candidate verification', change, error }) => {
+  const source = await fixturePlan({ versionFixture: true });
   write('node_modules/install-marker', 'installed once');
   setup?.();
   const before = snapshot();
 
   await expect(
-    release.versionReleaseCheckout({ cwd, plan }, (state, stage) => {
-      if (state === 'Starting' && stage === 'candidate verification') change();
+    prepareStableCandidate({ cwd, source }, (state, currentStage) => {
+      if (state === 'Starting' && currentStage === stage) change();
     })
   ).rejects.toThrow(error);
 
@@ -761,15 +872,34 @@ test.each([
   expect(readdirSync(temporaryRoot)).toEqual([]);
 });
 
+test('rejects and preserves a Changesets input created during candidate verification', async () => {
+  const source = await fixturePlan({ versionFixture: true });
+  const before = snapshot();
+  const path = '.changeset/new-release.md';
+  const content = `---\n"${backend}": patch\n---\n\nNew work.\n`;
+
+  await expect(
+    prepareStableCandidate({ cwd, source }, (state, stage) => {
+      if (state === 'Starting' && stage === 'candidate verification') write(path, content);
+    })
+  ).rejects.toThrow('The checkout contains unexpected Changesets input: new-release.');
+
+  const after = snapshot();
+  expect(after.refs).toBe(before.refs);
+  expect(after.head).toEqual(before.head);
+  expect(after.index).toEqual(before.index);
+  expect(readFileSync(join(cwd, path), 'utf8')).toBe(content);
+});
+
 test('leaves an existing ignored changelog symlink and its target intact', async () => {
-  const plan = await fixturePlan({ versionFixture: true });
+  const source = await fixturePlan({ versionFixture: true });
   write('.gitignore', `node_modules/\n/${frontendChangelog}\n`);
   const sourceSha = commit('build: ignore a local changelog');
   write('../other-notes.md', 'Preserve existing notes\n');
   symlinkSync(join(fixture, 'other-notes.md'), join(cwd, frontendChangelog));
   const before = snapshot();
 
-  await expect(release.versionReleaseCheckout({ cwd, plan: { ...plan, sourceSha } })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).rejects.toThrow(
     `${frontendChangelog} must be absent.`
   );
 
@@ -778,13 +908,13 @@ test('leaves an existing ignored changelog symlink and its target intact', async
 });
 
 test('rejects automatic Changesets commits before versioning', async () => {
-  const plan = await fixturePlan({ versionFixture: true });
+  const source = await fixturePlan({ versionFixture: true });
   const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
   write(configFile, JSON.stringify({ ...config, commit: true }));
   const sourceSha = commit('build: enable Changesets commits');
   const before = snapshot();
 
-  await expect(release.versionReleaseCheckout({ cwd, plan: { ...plan, sourceSha } })).rejects.toThrow(
+  await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).rejects.toThrow(
     'Set commit to false in .changeset/config.json before versioning.'
   );
 

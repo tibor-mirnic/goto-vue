@@ -2,16 +2,14 @@ import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
 import { type ReleaseHistory, gitIn, readReleaseHistory } from './release/history.ts';
-import { inspectTrustedHotfix, readHotfixContext } from './release/hotfixContext.ts';
+import { inspectTrustedHotfix, readCurrentHotfixOwners, readHotfixContext } from './release/hotfixContext.ts';
 import { createCandidateImageManifest } from './release/imageStage.ts';
-import { type ReleasePlan, createReleasePlan } from './release/plan.ts';
-import { createReleaseCandidate } from './release/preparation.ts';
+import { type ReleasePlan, createReleasePlan, selectStableRelease } from './release/plan.ts';
+import { createReleaseCandidate, prepareStableRelease } from './release/preparation.ts';
 import { publishReleaseWithAliases } from './release/publication.ts';
 
 export { type ReleaseHistory, type ReleasePlan, createReleasePlan, readReleaseHistory };
-export { writeReleaseChangesets } from './release/changesets.ts';
 export { type CommitImpact, mapReleaseImpact } from './release/impact.ts';
-export { prepareReleaseCheckout, versionReleaseCheckout } from './release/preparation.ts';
 export { type AppVersionPlan, calculateReleaseVersions } from './release/versions.ts';
 
 const usage = [
@@ -19,7 +17,8 @@ const usage = [
   '       vpx --silent ci-cd/release.ts --images <preparation.json> --source-sha <full SHA> [--source-ref refs/heads/main] [--registry-namespace <host/prefix>] [--receipt-dir <directory>] [--builder <name>]',
   '       vpx --silent ci-cd/release.ts --publish <preparation.json> <verified-images.json> --source-sha <full SHA> [--source-ref refs/heads/main] [--registry-namespace <host/prefix>] [--receipt-dir <directory>]',
   'Image and publication releases require --registry-namespace and --receipt-dir. No-release results require neither.',
-  'For explicit hotfixes, pass --hotfix-context <trusted.json>, --source-sha <full SHA> and --source-ref <full branch ref>.'
+  'For explicit hotfixes, pass --hotfix-context <trusted.json>, --source-sha <full SHA> and --source-ref <full branch ref>.',
+  'A fresh hotfix publish requires --hotfix-owners <protected.json> under the runner ownership lock.'
 ].join('\n');
 
 const runRelease = async (args: string[]) => {
@@ -40,6 +39,7 @@ const runRelease = async (args: string[]) => {
         images: { type: 'string' },
         publish: { type: 'string' },
         'hotfix-context': { type: 'string' },
+        'hotfix-owners': { type: 'string' },
         'registry-namespace': { type: 'string' },
         'receipt-dir': { type: 'string' },
         builder: { type: 'string' },
@@ -55,6 +55,7 @@ const runRelease = async (args: string[]) => {
     const handoff = values.publish ?? values.images;
     const sourceRef = values['source-ref'];
     const hotfixPath = values['hotfix-context'];
+    const ownersPath = values['hotfix-owners'];
     sourceSha = values['source-sha'];
     if (publishing) operation = 'Release publication';
     else if (processingImages) operation = 'Release images';
@@ -91,6 +92,9 @@ const runRelease = async (args: string[]) => {
       throw new Error('--registry-namespace and --receipt-dir require --images or --publish.');
     }
     if (values.builder !== undefined && !processingImages) throw new Error('--builder requires --images.');
+    if (ownersPath !== undefined && (!publishing || hotfixPath === undefined)) {
+      throw new Error('--hotfix-owners requires --publish with --hotfix-context.');
+    }
 
     stage = hotfixPath === undefined ? undefined : 'reading the trusted hotfix context';
     const hotfix = hotfixPath === undefined ? undefined : readHotfixContext(hotfixPath, sourceSha, sourceRef);
@@ -117,7 +121,15 @@ const runRelease = async (args: string[]) => {
       if (publishing) {
         stage = 'reading the verified image manifest';
         const manifest = readFileSync(positionals[0], 'utf8');
-        const result = await publishReleaseWithAliases(preparation, manifest, options, report);
+        const result = await publishReleaseWithAliases(
+          preparation,
+          manifest,
+          {
+            ...options,
+            readCurrentHotfixOwners: ownersPath === undefined ? undefined : () => readCurrentHotfixOwners(ownersPath)
+          },
+          report
+        );
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         const summary =
           result.status === 'completed' ? 'Git refs and image version aliases verified.' : 'No apps to release.';
@@ -144,13 +156,18 @@ const runRelease = async (args: string[]) => {
       console.error(`${preparing ? 'Hotfix preparation' : 'Hotfix plan'} complete for ${sourceSha}. ${summary}`);
       return;
     }
-    const plan = await createReleasePlan({ cwd, sourceSha, onboardingSha: values['onboarding-sha'] }, report);
-    preparing = values.prepare ?? false;
-    const candidate = preparing ? await createReleaseCandidate({ cwd, plan, sourceRef }, report) : null;
-    process.stdout.write(`${JSON.stringify(candidate ?? plan, null, 2)}\n`);
+    const selection = { cwd, sourceSha, onboardingSha: values['onboarding-sha'] };
+    let result: Awaited<ReturnType<typeof prepareStableRelease>>;
+    if (values.prepare) {
+      const stable = await selectStableRelease(selection, report);
+      preparing = true;
+      result = await prepareStableRelease({ cwd, sourceRef, stable }, report);
+    } else {
+      result = await createReleasePlan(selection, report);
+    }
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     let summary = 'No apps to release.';
-    if (candidate) summary = 'Local release candidate ready.';
-    else if (plan.status === 'release') summary = 'Proposed release ready.';
+    if (result.status === 'release') summary = preparing ? 'Local release candidate ready.' : 'Proposed release ready.';
     console.error(`${preparing ? 'Release preparation' : 'Release plan'} complete for ${sourceSha}. ${summary}`);
   } catch (error) {
     const failedStage = stage ? ` during ${stage}` : '';

@@ -318,7 +318,15 @@ export const rehearseHotfix = async (
   );
   assert.deepEqual(competingImages.verified.images, firstImages.verified.images);
   assert.deepEqual(refs(), before);
-  publish('hotfix-interrupted-alias', checkout, branchRef, first, firstImages, firstContext, {
+  const currentOwners = ['--hotfix-owners', file('hotfix-owners.json')];
+  save('hotfix-owners.json', { activeBranches: contenderPolicy.activeBranches });
+  publish('hotfix-reassigned-publish', checkout, branchRef, first, firstImages, [...firstContext, ...currentOwners], {
+    failure: /only current active branch/,
+    trace: []
+  });
+  assert.deepEqual(refs(), before);
+  save('hotfix-owners.json', { activeBranches: protectedContext.activeBranches });
+  publish('hotfix-interrupted-alias', checkout, branchRef, first, firstImages, [...firstContext, ...currentOwners], {
     failure: /Could not publish image version alias/,
     trace: ['push', `tag vite-app ${firstVersion}`]
   });
@@ -347,11 +355,30 @@ export const rehearseHotfix = async (
   assert.deepEqual(refs(), interrupted);
   assert.equal(await lookup(repository, firstVersion), undefined);
 
-  // Retry in a new CLI process using the protected attempt and refreshed publication refs.
-  git(checkout, 'fetch', '--quiet', '--tags', 'origin', `${branchRef}:${branchRef}`);
+  const retryRefs = () => ({
+    head: git(checkout, 'rev-parse', 'HEAD'),
+    branchSha: git(checkout, 'rev-parse', branchRef),
+    objectSha: git(checkout, 'rev-parse', `${firstTagRef}^{tag}`)
+  });
+  git(checkout, 'fetch', '--quiet', '--no-tags', 'origin', `${firstTagRef}:${firstTagRef}`);
+  const tagsOnly = retryRefs();
+  assert.deepEqual(tagsOnly, { head: first.candidate.candidateSha, branchSha: firstSource, objectSha: firstTagSha });
+  publish('hotfix-tags-only-retry', checkout, branchRef, first, firstImages, firstContext, {
+    failure: /must be on the selected first-parent history/,
+    trace: []
+  });
+  assert.deepEqual(refs(), interrupted);
+  assert.equal(await lookup(repository, firstVersion), undefined);
+
+  git(checkout, 'fetch', '--quiet', '--atomic', '--tags', 'origin', `${branchRef}:${branchRef}`);
+  const refreshed = retryRefs();
+  assert.deepEqual(refreshed, { ...tagsOnly, branchSha: first.candidate.candidateSha });
+  save('hotfix-1-retry-checkout.json', { branchRef, tagRef: firstTagRef, tagsOnly, refreshed });
+  const localBeforeRetry = git(checkout, 'show-ref', '--head');
   const retry = publish('hotfix-1-retry', checkout, branchRef, first, firstImages, firstContext, {
     trace: [`tag vite-app ${firstVersion}`]
   });
+  assert.equal(git(checkout, 'show-ref', '--head'), localBeforeRetry);
   assert.deepEqual(refs(), interrupted);
   const resumed = await confirm('hotfix-1', retry, branchRef, first, firstImages);
   if (delivery) {
@@ -375,9 +402,15 @@ export const rehearseHotfix = async (
     candidateSha: second.candidate.candidateSha
   });
   const secondImages = stageImages('hotfix-2-images', checkout, branchRef, second, secondContext);
-  const secondOutput = publish('hotfix-2-publish', checkout, branchRef, second, secondImages, secondContext, {
-    trace: ['push', `tag vite-app ${secondVersion}`]
-  });
+  const secondOutput = publish(
+    'hotfix-2-publish',
+    checkout,
+    branchRef,
+    second,
+    secondImages,
+    [...secondContext, ...currentOwners],
+    { trace: ['push', `tag vite-app ${secondVersion}`] }
+  );
   const secondRelease = await confirm('hotfix-2', secondOutput, branchRef, second, secondImages);
   const afterSecond = refs();
   const secondTagRef = `refs/tags/${second.candidate.gitTags[0]}`;

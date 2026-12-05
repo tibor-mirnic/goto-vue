@@ -1,10 +1,17 @@
+import { PatternMatcher } from '@e2b/dockerfile-utils';
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { usesVueTypeTool, vueTypeTool } from './buildInputs.ts';
+import { vueTypeConsumerPaths, vueTypeTool } from './buildInputs.ts';
 import { type HistoryCommit, type ReleaseHistory, gitIn } from './history.ts';
 import type { Git } from './manifests.ts';
-import { type Workspace, createWorkspaceReader, isE2ePath, productionPaths } from './workspace.ts';
+import {
+  type Workspace,
+  type WorkspacePackage,
+  createWorkspaceReader,
+  isE2ePath,
+  productionPaths
+} from './workspace.ts';
 
 type Reason =
   | { kind: 'app' | 'workspace' | 'unclassified'; path: string }
@@ -24,8 +31,10 @@ const identifiedNonImagePath = (path: string) =>
       ['.commitlintrc.json', '.editorconfig', 'tooling/oxlintPlugin.mjs'].includes(path) ||
       /(?:^|\/)\.git(?:ignore|keep)$/.test(path)));
 
+const rootDockerIgnore = '.dockerignore';
+const appDockerIgnore = /^apps\/[^/]+\/Dockerfile\.dockerignore$/;
+
 const sharedWorkspacePaths = new Set([
-  '.dockerignore',
   '.npmrc',
   '.node-version',
   '.nvmrc',
@@ -77,18 +86,64 @@ const fileOwner = (workspace: Workspace, path: string) => {
   }
 };
 
-const imageReasons = (workspace: Workspace, app: string, paths: readonly string[]): Reason[] => {
+const historicalVueBuildTasks = ['declarations', 'vue:typecheck'];
+
+const historicallyUsedVueTypeTool = (workspace: Workspace, { directory, manifest }: WorkspacePackage) => {
+  const build = manifest.scripts?.build ?? '';
+  const tool = posix.relative(directory, vueTypeTool);
+  return (
+    build.includes(tool) ||
+    (workspace.readFile(`${directory}/vite.config.ts`) ?? '').includes(tool) ||
+    historicalVueBuildTasks.some((task) => build.includes(`run ${task}`) && manifest.scripts?.[task]?.includes(tool))
+  );
+};
+
+const readDockerContext = (workspace: Workspace, app: string, sha?: string) => {
+  const dockerfile = `${workspace.packages.get(app)!.directory}/Dockerfile`;
+  const overridePath = `${dockerfile}.dockerignore`;
+  const override = workspace.readFile(overridePath);
+  const ignorePath = override === undefined ? rootDockerIgnore : overridePath;
+  const rules = override ?? workspace.readFile(rootDockerIgnore) ?? '';
+  try {
+    const matcher = new PatternMatcher(rules.replace(/^\uFEFF/, '').split(/\r?\n/));
+    return { dockerfile, ignorePath, matcher };
+  } catch (error) {
+    throw new Error(`Could not read Docker ignore rules from ${sha}:${ignorePath}.`, { cause: error });
+  }
+};
+
+const imageReasons = (
+  workspace: Workspace,
+  app: string,
+  paths: readonly string[],
+  historical: boolean,
+  sha?: string
+): Reason[] => {
+  const docker = historical ? undefined : readDockerContext(workspace, app, sha);
   const dependencies = productionPaths(workspace, app);
   const reasons: Reason[] = [];
   for (const path of paths) {
-    if (sharedWorkspacePaths.has(path)) {
+    if (docker) {
+      // Docker loads these build controls separately from the filtered context.
+      if (path === docker.ignorePath || path === docker.dockerfile) {
+        reasons.push({ kind: path === rootDockerIgnore ? 'workspace' : 'app', path });
+        continue;
+      }
+      if (path === rootDockerIgnore || appDockerIgnore.test(path) || docker.matcher.matches(path)) continue;
+    }
+    if (sharedWorkspacePaths.has(path) || path === rootDockerIgnore) {
       reasons.push({ kind: 'workspace', path });
       continue;
     }
     if (path === vueTypeTool) {
-      for (const [directory, dependencyPath] of dependencies) {
-        const owner = workspace.directories.get(directory);
-        if (owner && usesVueTypeTool(workspace, owner)) reasons.push({ kind: 'build-tool', path, dependencyPath });
+      const consumers = historical
+        ? Array.from(dependencies).flatMap(([directory, dependencyPath]) => {
+            const owner = workspace.directories.get(directory);
+            return owner && historicallyUsedVueTypeTool(workspace, owner) ? [dependencyPath] : [];
+          })
+        : vueTypeConsumerPaths(workspace, app, dependencies).values();
+      for (const dependencyPath of consumers) {
+        reasons.push({ kind: 'build-tool', path, dependencyPath });
       }
       continue;
     }
@@ -110,7 +165,7 @@ const imageReasons = (workspace: Workspace, app: string, paths: readonly string[
   return reasons;
 };
 
-export const mapReleaseImpact = ({ cwd, history, git = gitIn(cwd) }: Options): CommitImpact[] => {
+const mapImpact = ({ cwd, history, git = gitIn(cwd) }: Options, historical: boolean): CommitImpact[] => {
   const apps = Object.keys(history.apps).sort();
   // Each app history is a suffix of the same ordered list of non-release commits.
   const commits = Object.values(history.apps).reduce<readonly HistoryCommit[]>(
@@ -118,11 +173,16 @@ export const mapReleaseImpact = ({ cwd, history, git = gitIn(cwd) }: Options): C
     []
   );
   const readWorkspace = createWorkspaceReader(git);
+  let previousAfter: { sha: string; workspace: Workspace } | undefined;
   return commits.map((commit) => {
     const changed = changedPaths(git, commit);
     if (changed.before.length + changed.after.length === 0) return { ...commit, apps: {} };
-    const before = readWorkspace(commit.parentSha);
+    const before =
+      previousAfter && previousAfter.sha === commit.parentSha
+        ? previousAfter.workspace
+        : readWorkspace(commit.parentSha);
     const after = readWorkspace(commit.sha);
+    previousAfter = { sha: commit.sha, workspace: after };
     if (
       changed.before.includes('package.json') &&
       changed.after.includes('package.json') &&
@@ -136,12 +196,14 @@ export const mapReleaseImpact = ({ cwd, history, git = gitIn(cwd) }: Options): C
     }
     const entries = apps.flatMap((app) => {
       const reasons = new Map<string, Reason>();
-      for (const [workspace, paths] of [
-        [before, changed.before],
-        [after, changed.after]
+      for (const [workspace, paths, sha] of [
+        [before, changed.before, commit.parentSha],
+        [after, changed.after, commit.sha]
       ] as const) {
-        if (!workspace.apps.includes(app)) continue;
-        for (const reason of imageReasons(workspace, app, paths)) reasons.set(JSON.stringify(reason), reason);
+        if (paths.length === 0 || !workspace.apps.includes(app)) continue;
+        for (const reason of imageReasons(workspace, app, paths, historical, sha)) {
+          reasons.set(JSON.stringify(reason), reason);
+        }
       }
       if (reasons.size === 0) return [];
       return [
@@ -156,3 +218,8 @@ export const mapReleaseImpact = ({ cwd, history, git = gitIn(cwd) }: Options): C
     return { ...commit, apps: Object.fromEntries(entries) };
   });
 };
+
+export const mapReleaseImpact = (options: Options) => mapImpact(options, false);
+
+// Verify tags from the publisher that predated Docker context filtering and Vue task reachability.
+export const mapHistoricalHotfixImpact = (options: Options) => mapImpact(options, true);

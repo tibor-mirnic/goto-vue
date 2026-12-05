@@ -8,7 +8,7 @@ Run for pushes to `main`, including squash merges. From trusted runner event met
 
 Use a full clone with all release tags. Run `git fetch --tags origin` in a full clone, or `git fetch --unshallow --tags origin` in a shallow clone. Set `onboarding_sha` to `6e29b1882db8ea40387f56526257fb165c8912d6` for the original app baseline. That commit must be on the source’s first-parent history. Once every deployable app has a verified release on that history, `onboarding_sha` may be unset. [Release planner](release-planner.md)
 
-Work from the repository root. `HEAD` and the unambiguous local `main` branch must both point to `source_sha`. For a detached CI checkout at the trusted `main` revision, create the local branch with `git branch main "$source_sha"` if it is absent and pass the triggering ref to preparation. The checkout must have no staged or unstaged changes and no untracked files outside the ignore rules.
+Work from the repository root. `HEAD` and the local `refs/heads/main` branch must both point to `source_sha`. For a detached CI checkout at the trusted `main` revision, create the local branch with `git branch main "$source_sha"` if it is absent and pass the triggering ref to preparation. The checkout must have no staged or unstaged changes and no untracked files outside the ignore rules.
 
 Run these blocks in order in a CI shell script from the same checkout. The script exits successfully when there is no release. Keep the JSON and evidence files in the temporary directory outside the checkout. [Git, Node.js and pnpm prerequisites](../../README.md#first-checkout)
 
@@ -19,7 +19,6 @@ set -eu
 test "$source_ref" = refs/heads/main
 test "$(git rev-parse --is-shallow-repository)" = false
 test "$(git rev-parse --verify HEAD)" = "$source_sha"
-test "$(git rev-parse --symbolic-full-name --verify main)" = refs/heads/main
 test "$(git rev-parse --verify refs/heads/main)" = "$source_sha"
 head_ref=$(git rev-parse --symbolic-full-name --verify HEAD)
 case "$head_ref" in
@@ -33,7 +32,7 @@ handoff_dir=$(mktemp -d /tmp/goto-release.XXXXXX)
 pnpm install --frozen-lockfile
 ```
 
-The frozen install supplies the workspace dependencies, `vp` and `vpx`, the Changesets CLI and its planner dependencies, and commitlint for the Git hooks. Preparation uses the installed Changesets CLI to check and apply versions and the Vite+ formatter to format changelogs. The release step reuses this installation.
+The frozen install supplies the workspace dependencies, `vp` and `vpx`, the Changesets libraries and changelog generator, and commitlint for the Git hooks. The release step reuses this installation.
 
 ## Validate the source
 
@@ -55,7 +54,11 @@ test "$validation_status" -eq 0
 
 ## Prepare the candidate
 
-Prepare in place. Stage progress goes to stderr, and a successful invocation writes one JSON object to stdout. Check the exit status before reading the result.
+Prepare in place. Preparation rejects existing Changesets inputs and prerelease state in `.changeset` before applying versions. It groups the same history-derived inputs as preview, then assembles them once using the verified checkout’s workspace graph and committed `.changeset/config.json`. The assembled releases must match the eligible apps’ package names, bump types, current versions and expected new versions. Preparation applies that native plan through the Changesets library and formats the app changelogs with Vite+.
+
+The configured Changesets changelog renderer supplies the release notes and dependency notes. Retrying the same plan provides the renderer with the same in-memory Changesets IDs. Preparation verifies that each released app has one entry for its planned version before older entries, preserves the formatted history, and checks that the changelog bytes stay the same after formatting.
+
+Stage progress goes to stderr, and a successful invocation writes one JSON object to stdout. Check the exit status before reading the result.
 
 ```sh
 release() {
@@ -98,7 +101,7 @@ For `status: release`, the output contains these fields.
 | `gitTags`                                      | Ordered tag names for later Git publication.                                                               |
 | `apps`                                         | Affected apps in plan order. Each entry has `packageName`, source-relative `directory` and `version`.      |
 
-On preparation failure, stop before image builds and keep stderr for diagnosis. Preparation attempts to remove the Changesets input files it created. A failure after versioning starts can leave manifest, changelog or index changes. Inspect `git status`, `git diff` and `git diff --cached`. Restore the identified tracked paths to `source_sha` in both the index and working tree with `git restore --source="$source_sha" --staged --worktree`, passing those paths after `--`. Remove any confirmed leftover generated files. Verify the clean source checkout again before retrying. If the checkout state is uncertain or remote `main` has advanced, start a fresh CI run from the trusted source.
+On preparation failure, stop before image builds and keep stderr for diagnosis. A failure after versioning starts can leave manifest, changelog or index changes. Inspect `git status`, `git diff` and `git diff --cached`. Restore the affected tracked files to `source_sha` in both the index and working tree with `git restore --source="$source_sha" --staged --worktree`, passing those paths after `--`. Remove any newly created changelog you confirm came from the failed attempt. Verify the clean source checkout again before retrying. If the checkout state is uncertain or remote `main` has advanced, start a fresh CI run from the trusted source.
 
 ### Prepare an explicit hotfix
 
@@ -109,12 +112,14 @@ pnpm --silent run ci-cd:release --source-sha "$source_sha" \
   --source-ref "$source_ref" --hotfix-context "$hotfix_context" > "$release_dir/preparation.json"
 ```
 
-The same installed Changesets CLI checks the single-app patch plan and adds the allocated suffix using calculated snapshot versioning. Preparation sets the pinned source as the Changesets comparison point and enables calculated versions in the local config for the duration of the relevant command. It restores the original config bytes afterward. The candidate verification checks the exact app manifest version and changelog entry, preserves earlier changelog history, and verifies the lockfile and all other paths.
+Preparation supplies the allocated `hotfix.N` suffix to Changesets and checks that the calculated snapshot releases only the selected app at the planned version. It applies the assembled plan to the checkout. The candidate verification checks the exact app manifest version and changelog entry, preserves earlier changelog history, and verifies the lockfile and all other paths.
 
 The resulting one-parent candidate is checked out with detached `HEAD`. The selected local branch stays at the validated source. The preparation result carries a `hotfix` record with the verified app, base tag and object IDs, branch, source, allocated version, Git tag and candidate SHA. After successful preparation, read the candidate SHA directly from Git and preserve it alongside the original protected context for image and publication verification. A verified no-release result carries the hotfix selection and has no candidate. [Record the hotfix attempt](pipeline-example.md#explicit-hotfix-release)
 
-On failure, preparation removes its generated Changesets input and restores its temporary config when the file still matches the override it wrote. Inspect and restore any partial versioning output before retrying.
+If preparation fails, follow the same checkout inspection and recovery steps using the selected hotfix source SHA.
 
 ## Use the saved handoff
 
 For a release run, pass the saved preparation JSON and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Pass both saved JSON files to `ci-cd:release:publish` from that same checkout. Keep the saved results and build receipts across retries. For a hotfix, pass the selected branch and protected attempt context to both commands. [Commands and runner prerequisites](pipeline-example.md)
+
+The image stage materializes the candidate’s committed bytes, executable modes and symlink targets in a temporary build context. It reads the candidate’s export attributes in isolation and rejects committed `export-ignore` or `export-subst` rules that apply to an archive entry. The archive uses the raw committed bytes regardless of Git checkout conversions or runner-local attribute settings.

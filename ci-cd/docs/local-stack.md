@@ -196,18 +196,33 @@ NUXT_IMAGE=registry.example/team/goto/nuxt-app@sha256:22222222222222222222222222
 NUXT_PORT=39101
 ```
 
+Use this wrapper for the target. Compose gives shell variables priority over the env file, so the wrapper clears the three deployment inputs for each invocation.
+
 ```bash
-docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml up -d
-docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml ps
+published_stack() {
+  env -u API_IMAGE -u NUXT_IMAGE -u NUXT_PORT \
+    docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml "$@"
+}
+
+published_stack up -d
+published_stack ps
 curl -fsS --retry 10 --retry-all-errors --retry-max-time 20 --max-time 2 \
   http://127.0.0.1:39101/api/palettes/aurora
 curl -fsS http://127.0.0.1:39101/palette-ssr
 ```
 
-For a Nuxt-only release, update only `NUXT_IMAGE` in the same env file. Compose resolves both image variables and updates the selected service. Nuxt reaches the existing Hono service at `http://api:4000`. For an API-only release, update `API_IMAGE` and select `api` in the command.
+For a Nuxt-only release, update only `NUXT_IMAGE` in the same env file and select `nuxt`. Nuxt reaches the existing Hono service at `http://api:4000`.
 
 ```bash
-docker compose -p goto-dev --env-file /tmp/goto-dev.env -f ci-cd/compose.deploy.yaml up -d --no-deps nuxt
+published_stack up -d --no-deps nuxt
 ```
 
-To check a service's running image, use `docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' <container>` and compare the reference and image ID with the release and `docker image inspect --format '{{.Id}}' <repository@digest>`. Use the same Compose project and env file with `down` to tear down the disposable target.
+For an API-only release, update only `API_IMAGE` and select `api`.
+
+```bash
+published_stack up -d --no-deps api
+```
+
+Run `published_stack config` to preview both references and the published Nuxt port before starting the target. For a single-service release, run `published_stack config nuxt` or `published_stack config api` for the selected service. Use the rendered Nuxt host port in the HTTP probes if you change it from 39101.
+
+To check a service's running image, use `docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' <container>` and compare the reference and image ID with the release and `docker image inspect --format '{{.Id}}' <repository@digest>`. Use `published_stack down` to tear down the disposable target.

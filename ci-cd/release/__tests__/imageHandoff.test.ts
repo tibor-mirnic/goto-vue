@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { formatReleaseTag } from '../evidence.ts';
-import { createHotfixReleasePlan } from '../hotfixPlan.ts';
+import { inspectTrustedHotfix, readHotfixContext } from '../hotfixContext.ts';
 import { readImageHandoff } from '../imageHandoff.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -15,6 +15,7 @@ const primary = { packageName: '@demo/web', directory: 'apps/front-office', vers
 const secondary = { packageName: '@sample/web', directory: 'apps/admin-console', version: '0.0.1' };
 const unaffected = { packageName: '@demo/api', directory: 'apps/service', version: '0.0.0' };
 const registryNamespace = 'registry.example/team';
+let fixture: string;
 let cwd: string;
 
 const git = (...args: string[]) =>
@@ -72,20 +73,21 @@ test('binds a hotfix candidate to the independently selected app, base, branch a
   commit('build: establish the source');
   manifest(primary, baseVersion);
   const baseSha = commit(`chore: release ${primary.packageName}:v${baseVersion}`);
-  git('tag', '-a', baseTag, '-m', `Image: registry.example/team/demo/web@sha256:${'c'.repeat(64)}`, baseSha);
+  const repository = `${registryNamespace}/demo/web`;
+  const annotation = `Image: ${repository}@sha256:${'c'.repeat(64)}`;
+  git('tag', '-a', baseTag, '-m', annotation, baseSha);
+  const baseTagSha = git('rev-parse', `refs/tags/${baseTag}`);
   git('switch', '-qc', 'customer-recovery');
   write(`${primary.directory}/src/index.ts`, 'export const limit = 20;\n');
   const sourceSha = commit('fix: raise the default limit');
   const activeBranches = [{ packageName: primary.packageName, targetVersion, branchRef }];
-  const plan = createHotfixReleasePlan({
-    cwd,
-    selection: { baseTag, branchRef, sourceSha },
-    activeBranches
-  });
+  const contextPath = join(fixture, 'hotfix-context.json');
+  const context = { baseTag, baseTagSha, activeBranches };
+  writeFileSync(contextPath, JSON.stringify(context));
+  const { plan } = inspectTrustedHotfix(cwd, readHotfixContext(contextPath, sourceSha, branchRef));
   const { status, gitTag, version } = plan;
-  expect(status).toBe('release');
+  if (status !== 'release') throw new Error('Expected a hotfix release.');
   expect(version).toBe(`${targetVersion}-hotfix.1`);
-  if (!version) throw new Error('Expected a hotfix version.');
 
   git('switch', '-q', '--detach', sourceSha);
   manifest(primary, version);
@@ -96,37 +98,65 @@ test('binds a hotfix candidate to the independently selected app, base, branch a
   const app = { ...primary, version };
   const details = metadata([app]);
   const candidateSha = commit(details.releaseCommitMessage);
-  const hotfix = { ...plan, status, version, gitTag, candidateSha };
+  const hotfix = { ...plan, candidateSha };
   const preparation = { status, preparationDir: cwd, sourceSha, candidateSha, apps: [app], ...details };
-  const options = { cwd, sourceSha, registryNamespace, hotfix: { expected: hotfix, activeBranches } };
+  writeFileSync(contextPath, JSON.stringify({ ...context, candidateSha }));
+  const options = { cwd, sourceSha, registryNamespace, hotfix: readHotfixContext(contextPath, sourceSha, branchRef) };
+  const savedPreparation = JSON.stringify({ ...preparation, hotfix });
+  const validateHotfix = () => readImageHandoff(savedPreparation, options);
   const refs = git('show-ref', '--head');
-
-  expect(gitTag).toBe(`${primary.packageName}-${version}`);
-  expect(readImageHandoff(JSON.stringify({ ...preparation, hotfix }), options)).toEqual({
+  const expected = {
     ...preparation,
     hotfix,
-    apps: [{ ...app, repository: 'registry.example/team/demo/web', candidateTag: `candidate-${candidateSha}` }]
-  });
+    apps: [{ ...app, repository, candidateTag: `candidate-${candidateSha}` }]
+  };
+
+  expect(gitTag).toBe(`${primary.packageName}-${version}`);
+  expect(validateHotfix()).toEqual(expected);
   expect(() => readImageHandoff(JSON.stringify(preparation), options)).toThrow(/hotfix selection/i);
-  expect(() => readImageHandoff(JSON.stringify({ ...preparation, hotfix }), { cwd, sourceSha })).toThrow(
-    /hotfix selection/i
-  );
+  expect(() => readImageHandoff(savedPreparation, { cwd, sourceSha })).toThrow(/hotfix selection/i);
   expect(() => readImageHandoff(JSON.stringify(preparation), { cwd, sourceSha, registryNamespace })).toThrow(/X\.Y\.Z/);
   expect(git('show-ref', '--head')).toBe(refs);
 
-  git('tag', '-fa', baseTag, '-m', `Image: registry.example/team/demo/web@sha256:${'0'.repeat(64)}`, baseSha);
-  expect(() => readImageHandoff(JSON.stringify({ ...preparation, hotfix }), options)).toThrow(/verified app, base/i);
+  const tagRef = `refs/tags/${baseTag}`;
+  git('tag', '-fa', baseTag, '-m', `Updated base annotation\n\n${annotation}`, baseSha);
+  const replacedBase = JSON.stringify({ ...preparation, hotfix: { ...hotfix, baseTagSha: git('rev-parse', tagRef) } });
+  expect(() => readImageHandoff(replacedBase, options)).toThrow(/must match the trusted tag object/i);
+  git('update-ref', tagRef, baseTagSha);
+
+  const advancedSource = git('commit-tree', `${sourceSha}^{tree}`, '-p', sourceSha, '-m', 'fix: record a follow-up');
+  git('update-ref', branchRef, advancedSource, sourceSha);
+  expect(validateHotfix).toThrow(/saved hotfix attempt is stale/i);
+
+  const competingCandidate = git(
+    'commit-tree',
+    `${candidateSha}^{tree}`,
+    '-p',
+    advancedSource,
+    '-m',
+    details.releaseCommitMessage
+  );
+  git('update-ref', branchRef, competingCandidate, advancedSource);
+  git('tag', '-a', gitTag, '-m', annotation, competingCandidate);
+  expect(validateHotfix).toThrow(/published hotfix.*conflicts with the saved source or candidate/i);
+
+  git('update-ref', branchRef, candidateSha, competingCandidate);
+  git('tag', '-fa', gitTag, '-m', annotation, candidateSha);
+  const publishedHotfixTagSha = git('rev-parse', '--verify', `refs/tags/${gitTag}^{tag}`);
+  expect(validateHotfix()).toEqual({ ...expected, publishedHotfixTagSha });
 });
 
 beforeEach(() => {
-  cwd = realpathSync(mkdtempSync(join(tmpdir(), 'release-image-handoff-')));
+  fixture = realpathSync(mkdtempSync(join(tmpdir(), 'release-image-handoff-')));
+  cwd = join(fixture, 'checkout');
+  mkdirSync(cwd);
   git('init', '-qb', 'main');
   git('config', 'user.name', 'Release Fixture');
   git('config', 'user.email', 'fixture@example.test');
   write('.gitignore', 'dist/\n');
 });
 
-afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+afterEach(() => rmSync(fixture, { recursive: true, force: true }));
 
 test('names scoped apps from their manifests and keeps equal basenames distinct without writing Git state', () => {
   const handoff = prepare();
@@ -164,7 +194,11 @@ test('uses the exact candidate manifest version in the Git tag and image alias',
 test.each([
   'https://registry.example/team',
   'registry/team',
+  'REGISTRY/team',
+  'Registry/team',
+  'LOCALHOST/team',
   'registry.example:0/team',
+  'registry:65536/team',
   'registry.example/team/',
   'registry.example/team//subgroup',
   'registry.example/group:tag',
@@ -175,23 +209,31 @@ test.each([
   expect(() => validate(prepare(), namespace)).toThrow(/registry namespace/i);
 });
 
-test.each(['localhost:5000', '[2001:db8::1]:5000', 'REGISTRY'])(
-  'names an unscoped package in a namespace on registry %s',
-  (host) => {
-    const app = { ...primary, packageName: 'release__web' };
-    const handoff = prepare([app]);
-    const namespace = `${host}/work-team/staging`;
-    const validated = validate(handoff, namespace);
-    if (validated.status !== 'release') throw new Error('Expected a release handoff.');
-    expect(validated.apps).toEqual([
-      {
-        ...app,
-        repository: `${namespace}/release__web`,
-        candidateTag: `candidate-${handoff.candidateSha}`
-      }
-    ]);
-  }
-);
+test.each([
+  'registry.example',
+  'Registry.Example:5000',
+  'registry:5000',
+  'REGISTRY:5000',
+  'localhost',
+  'localhost:5000',
+  '127.0.0.1',
+  '127.0.0.1:5000',
+  '[::1]',
+  '[2001:db8::1]:5000'
+])('names an unscoped package in a namespace on registry %s', (host) => {
+  const app = { ...primary, packageName: 'release__web' };
+  const handoff = prepare([app]);
+  const namespace = `${host}/work-team/staging`;
+  const validated = validate(handoff, namespace);
+  if (validated.status !== 'release') throw new Error('Expected a release handoff.');
+  expect(validated.apps).toEqual([
+    {
+      ...app,
+      repository: `${namespace}/release__web`,
+      candidateTag: `candidate-${handoff.candidateSha}`
+    }
+  ]);
+});
 
 test.each(['@demo/_web', '@demo/web-', '@demo/web___kit'])('rejects an unrepresentable npm package name %s', (name) => {
   expect(() => validate(prepare([{ ...primary, packageName: name }]))).toThrow(/image repository/i);

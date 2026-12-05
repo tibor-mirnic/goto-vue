@@ -108,7 +108,8 @@ export const checkPublishedGit = (
     const annotation = remoteGit('cat-file', 'tag', object);
     const [tagHeader, ...tagMessage] = annotation.split('\n\n');
     assert.deepEqual(tagHeader.split('\n').slice(0, 3), [`object ${candidateSha}`, 'type commit', `tag ${gitTag}`]);
-    assert.equal(tagMessage.join('\n\n'), `Image: ${reference(image)}\n`);
+    const policy = version.includes('-hotfix.') ? 'Hotfix-Impact-Policy: 2\n' : '';
+    assert.equal(tagMessage.join('\n\n'), `Image: ${reference(image)}\n${policy}`);
     return { gitTag, object, annotation };
   });
   return { branchRef, branchSha: expectedBranchSha, candidateSha, commit, tags };

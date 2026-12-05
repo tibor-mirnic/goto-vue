@@ -50,6 +50,8 @@ export const hasHotfixReleaseClaim = (
 
 const imageAnnotation = /^Image: ([^@\s]+)@(sha256:[0-9a-f]{64})$/;
 const historicalImageRepository = /^[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+$/;
+const hotfixImpactField = 'Hotfix-Impact-Policy';
+const currentHotfixImpact = `${hotfixImpactField}: 2`;
 
 type ReleaseImage = { repository: string; digest: string };
 
@@ -59,6 +61,16 @@ export const formatReleaseTagAnnotation = ({ repository, digest }: ReleaseImage)
     throw new Error('Provide an image repository and its sha256 digest for the release tag.');
   }
   return line;
+};
+
+export const formatHotfixTagAnnotation = (image: ReleaseImage) =>
+  `${formatReleaseTagAnnotation(image)}\n${currentHotfixImpact}`;
+
+export const readHotfixImpactPolicy = (annotation: string, tagName: string) => {
+  const fields = annotation.split('\n').filter((line) => line.trimStart().startsWith(`${hotfixImpactField}:`));
+  if (fields.length === 0) return 'historical';
+  if (fields.length === 1 && fields[0] === currentHotfixImpact) return 'current';
+  throw new Error(`Tag ${tagName} has an unsupported or repeated ${hotfixImpactField} annotation.`);
 };
 
 export const parseReleaseTagAnnotation = (annotation: string): ReleaseImage | undefined => {
@@ -99,8 +111,12 @@ export const readReleaseTags = (git: Git) => {
   });
 };
 
-const releaseTagsByCommit = (git: Git, refs: ReturnType<typeof readReleaseTags>, history: ReadonlySet<string>) => {
-  const tags = new Map<string, ReleaseTag[]>();
+export const releaseTagsByCommit = (
+  git: Git,
+  refs: ReturnType<typeof readReleaseTags>,
+  history: Pick<ReadonlySet<string>, 'has'>
+) => {
+  const tags = new Map<string, (typeof refs)[number][]>();
   for (const tag of refs) {
     const { objectSha, targetType, targetSha } = tag;
     const sha = targetType === 'tag' ? git('rev-parse', '--verify', `${objectSha}^{}`).trim() : targetSha || objectSha;
@@ -131,10 +147,12 @@ export const verifyReleaseTag = (
   if (name !== `tag ${tag.name}`) {
     throw releaseError(sha, `Tag ${tag.name} must match its annotated tag object's name.`);
   }
-  const image = parseReleaseTagAnnotation(paragraphs.join('\n\n'));
+  const annotation = paragraphs.join('\n\n');
+  const image = parseReleaseTagAnnotation(annotation);
   if (!image || (!allowHistoricalImageRepository && !isImageRepository(image.repository))) {
     throw releaseError(sha, `Tag ${tag.name} must contain one Image: registry/repository@sha256:<digest> annotation.`);
   }
+  return annotation;
 };
 
 const tagMatchesApp = ({ name }: ReleaseTag, manifests: AppManifests) => {
@@ -215,15 +233,15 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
   return versions;
 };
 
-const verifyReleaseChanges = (
+export const verifyReleaseChanges = (
   git: Git,
   { sha, parentSha }: Pick<HistoryCommit, 'sha' | 'parentSha'>,
-  versions: ReadonlyMap<string, AppRelease>,
+  versions: Iterable<AppRelease>,
   previousVersion?: string
 ) => {
   if (!parentSha) throw releaseError(sha, 'A release commit requires a parent with the previous app versions.');
 
-  const expectedManifests = new Map(Array.from(versions.values(), (app) => [app.path, app]));
+  const expectedManifests = new Map(Array.from(versions, (app) => [app.path, app]));
   const changelogs = new Set(Array.from(expectedManifests.keys(), appChangelogPath));
   const fields = git(
     'diff-tree',
@@ -289,7 +307,7 @@ const verifyReleaseCommit = (
   if (tags.length === 0) return undefined;
 
   const versions = readReleaseVersions(git, commit, tags, manifests);
-  verifyReleaseChanges(git, commit, versions);
+  verifyReleaseChanges(git, commit, versions.values());
   return versions;
 };
 
@@ -327,12 +345,26 @@ export const verifyHotfixCommit = (
   }
   const app = manifestsAt(sha).get(packageName);
   if (!app) throw releaseError(sha, `The hotfix commit must contain a deployable app manifest for ${packageName}.`);
-  verifyReleaseChanges(
-    git,
-    { sha, parentSha },
-    new Map([[packageName, { ...app, expectedVersion: version }]]),
-    previousVersion
-  );
+  verifyReleaseChanges(git, { sha, parentSha }, [{ ...app, expectedVersion: version }], previousVersion);
+};
+
+export const findVerifiedStableReleaseMetadata = (
+  git: Git,
+  history: readonly HistoryCommit[],
+  tagsByCommit: ReturnType<typeof releaseTagsByCommit>,
+  manifestsAt: (sha: string) => AppManifests
+) => {
+  const releaseShas = new Set<string>();
+  for (const commit of history) {
+    const tags = tagsByCommit.get(commit.sha);
+    if (!tags || !hasReleaseCommitTitle(commit) || !tags.some(({ name }) => releaseTag.test(name))) continue;
+    try {
+      if (verifyReleaseCommit(git, commit, tags, manifestsAt)) releaseShas.add(commit.sha);
+    } catch {
+      // Unverified stable release claims stay visible to hotfix impact analysis.
+    }
+  }
+  return releaseShas;
 };
 
 export const readStableReleaseBase = (
