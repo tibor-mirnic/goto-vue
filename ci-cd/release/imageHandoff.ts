@@ -12,7 +12,12 @@ import {
   type HotfixVersionPlan,
   inspectHotfixPlan
 } from './hotfixPlan.ts';
-import { isImageRegistryHost, isImageRepository, isImageRepositoryComponent } from './imageReference.ts';
+import {
+  imageRepositoryPathForPackage,
+  isImageRegistryHost,
+  isImageRepository,
+  isImageRepositoryComponent
+} from './imageReference.ts';
 import { type Git, checkManifestVersionChange, createManifestReader } from './manifests.ts';
 
 type Options = {
@@ -80,7 +85,7 @@ const readImageApps = (
     if (input.directory !== directory) throw new Error(`Expected app directory ${directory} for ${packageName}.`);
     if (input.version !== version) throw new Error(`Expected candidate version ${version} for ${packageName}.`);
 
-    const repository = `${host}/${path}/${packageName.replace(/^@/, '')}`;
+    const repository = `${host}/${path}/${imageRepositoryPathForPackage(packageName)}`;
     if (!isImageRepository(repository)) {
       throw new Error(`Package ${packageName} cannot be represented as image repository ${repository}.`);
     }
