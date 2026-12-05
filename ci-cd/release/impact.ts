@@ -12,7 +12,7 @@ type Reason =
 
 export type CommitImpact = HistoryCommit & { apps: Record<string, readonly Reason[]> };
 
-type Options = { cwd: string; history: ReleaseHistory };
+type Options = { cwd: string; history: ReleaseHistory; git?: Git };
 
 const identifiedNonImagePath = (path: string) =>
   isE2ePath(path) ||
@@ -110,14 +110,13 @@ const imageReasons = (workspace: Workspace, app: string, paths: readonly string[
   return reasons;
 };
 
-export const mapReleaseImpact = ({ cwd, history }: Options): CommitImpact[] => {
+export const mapReleaseImpact = ({ cwd, history, git = gitIn(cwd) }: Options): CommitImpact[] => {
   const apps = Object.keys(history.apps).sort();
   // Each app history is a suffix of the same ordered list of non-release commits.
   const commits = Object.values(history.apps).reduce<readonly HistoryCommit[]>(
     (longest, app) => (app.commits.length > longest.length ? app.commits : longest),
     []
   );
-  const git = gitIn(cwd);
   const readWorkspace = createWorkspaceReader(git);
   return commits.map((commit) => {
     const changed = changedPaths(git, commit);

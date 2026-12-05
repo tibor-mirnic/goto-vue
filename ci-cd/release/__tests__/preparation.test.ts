@@ -8,6 +8,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   utimesSync,
@@ -19,6 +20,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
 import * as release from '../../release.ts';
+import { createHotfixReleasePlan } from '../hotfixPlan.ts';
+import { createReleaseCandidate } from '../preparation.ts';
 
 const backend = '@sample/backend';
 const frontend = '@sample/frontend';
@@ -166,6 +169,204 @@ afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(fixture, { recursive: true, force: true });
   expect(invokedInstaller).toBe('');
+});
+
+const hotfixBranch = 'refs/heads/customer-recovery';
+const stableBaseTag = `${backend}-v1.2.4`;
+const activeHotfixBranches = [{ packageName: backend, targetVersion: '1.2.5', branchRef: hotfixBranch }];
+const imageAnnotation = `Image: registry.example/team/backend@sha256:${'a'.repeat(64)}`;
+
+const startHotfix = async () => {
+  await fixturePlan({ versionFixture: true });
+  manifest(backendManifest, backend, '1.2.4', { [shared]: 'workspace:*' });
+  const baseSha = commit(`chore: release 1 app\n\n${backend}:v1.2.4`);
+  git(cwd, 'tag', '-a', stableBaseTag, '-m', imageAnnotation, baseSha);
+  git(cwd, 'switch', '-qc', 'customer-recovery');
+  git(cwd, 'branch', '-D', 'main');
+  write('node_modules/install-marker', 'installed once');
+  return baseSha;
+};
+
+const commitHotfix = () => {
+  write('apps/queue-runner/src/worker.ts', 'recover queued jobs');
+  return commit('fix: recover queued jobs');
+};
+
+const hotfixOptions = (sourceSha: string) => {
+  const selection = { baseTag: stableBaseTag, branchRef: hotfixBranch, sourceSha };
+  const hotfix = { selection, activeBranches: activeHotfixBranches };
+  return { cwd, plan: createHotfixReleasePlan({ cwd, ...hotfix }), hotfix };
+};
+
+test('prepares hotfix .1 and .2 with installed Changesets in the same checkout', async () => {
+  await startHotfix();
+  const configPath = join(cwd, configFile);
+  const config = readFileSync(configPath);
+  chmodSync(configPath, 0o664);
+  const baseTagSha = git(cwd, 'rev-parse', stableBaseTag);
+  for (const counter of [1, 2]) {
+    if (counter === 2) git(cwd, 'switch', '-q', 'customer-recovery');
+    write('apps/queue-runner/src/worker.ts', `recover queued jobs ${counter}`);
+    const subject = `fix: recover queued jobs ${counter}`;
+    const sourceSha = commit(subject);
+    if (counter === 2) git(cwd, 'switch', '-q', '--detach', sourceSha);
+    const options = hotfixOptions(sourceSha);
+    const version = `1.2.5-hotfix.${counter}`;
+    const tag = `${backend}-${version}`;
+    const candidate = await createReleaseCandidate(options);
+    if (!candidate || !('candidateSha' in candidate)) throw new Error('Expected a hotfix candidate.');
+    expect(candidate).toMatchObject({
+      preparationDir: realpathSync(cwd),
+      hotfix: { ...options.plan, candidateSha: candidate.candidateSha },
+      releaseCommitSubject: 'chore: release 1 app',
+      releaseCommitMessage: `chore: release 1 app\n\n${backend}:v${version}`,
+      gitTags: [tag],
+      apps: [{ packageName: backend, directory: 'apps/queue-runner', version }]
+    });
+    expect(git(cwd, 'rev-list', '--parents', '-n', '1', 'HEAD')).toBe(`${candidate.candidateSha} ${sourceSha}`);
+    expect(git(cwd, 'rev-parse', '--symbolic-full-name', 'HEAD')).toBe('HEAD');
+    expect(git(cwd, 'rev-parse', hotfixBranch)).toBe(sourceSha);
+    expect(git(cwd, 'diff', '--name-only', sourceSha, 'HEAD')).toBe(`${backendChangelog}\n${backendManifest}`);
+    expect(git(cwd, 'show', `HEAD:${backendChangelog}`)).toContain(
+      `## ${version}\n\n### Patch Changes\n\n- ${subject}`
+    );
+    expect(git(cwd, 'show', `HEAD:${backendChangelog}`)).toContain(oldReleaseEntry.trimEnd());
+    expect(JSON.parse(git(cwd, 'show', `HEAD:${backendManifest}`)).version).toBe(version);
+    expect(git(cwd, 'rev-parse', stableBaseTag)).toBe(baseTagSha);
+    expect(readFileSync(configPath)).toEqual(config);
+    expect(statSync(configPath).mode & 0o777).toBe(0o664);
+    expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
+    expect(git(cwd, 'status', '--porcelain=v1')).toBe('');
+    expect(readdirSync(temporaryRoot)).toEqual([]);
+
+    if (counter === 1) {
+      git(cwd, 'switch', '-q', '--detach', sourceSha);
+      await expect(createReleaseCandidate(options)).resolves.toEqual(candidate);
+    }
+    git(cwd, 'update-ref', hotfixBranch, candidate.candidateSha, sourceSha);
+    git(cwd, 'tag', '-a', tag, '-m', imageAnnotation, candidate.candidateSha);
+  }
+});
+
+test.each([
+  ['baseTag', `${backend}-1.2.4`],
+  ['baseTagSha', '1'.repeat(40)],
+  ['baseSha', '2'.repeat(40)],
+  ['branchRef', 'refs/heads/other-customer'],
+  ['sourceSha', '3'.repeat(40)],
+  ['packageName', frontend],
+  ['version', '1.2.5-hotfix.2'],
+  ['candidateSha', '4'.repeat(40)]
+])('rejects a changed hotfix plan field %s before generating input', async (field, value) => {
+  await startHotfix();
+  const options = hotfixOptions(commitHotfix());
+  const before = snapshot();
+  await expect(createReleaseCandidate({ ...options, plan: { ...options.plan, [field]: value } })).rejects.toThrow(
+    'The hotfix plan must match'
+  );
+  expect(snapshot()).toEqual(before);
+});
+
+test('rejects a hotfix plan when the selected branch advanced', async () => {
+  await startHotfix();
+  const options = hotfixOptions(commitHotfix());
+  write('apps/queue-runner/src/worker.ts', 'recover other jobs');
+  commit('fix: recover other jobs');
+  const before = snapshot();
+  await expect(createReleaseCandidate(options)).rejects.toThrow('must match the tip');
+  expect(snapshot()).toEqual(before);
+});
+
+test('rejects a checkout attached through a symbolic alias of the selected branch', async () => {
+  await startHotfix();
+  const options = hotfixOptions(commitHotfix());
+  git(cwd, 'symbolic-ref', 'refs/heads/branch-alias', hotfixBranch);
+  git(cwd, 'symbolic-ref', 'HEAD', 'refs/heads/branch-alias');
+  const before = snapshot();
+  await expect(createReleaseCandidate(options)).rejects.toThrow('Checkout is at refs/heads/branch-alias.');
+  expect(snapshot()).toEqual(before);
+});
+
+test('checks the pinned hotfix base again before writing generated inputs', async () => {
+  const baseSha = await startHotfix();
+  const options = hotfixOptions(commitHotfix());
+  const before = snapshot();
+
+  await expect(
+    createReleaseCandidate(options, (state, stage) => {
+      if (state === 'Starting' && stage === 'Changesets status') {
+        git(cwd, 'tag', '-fa', stableBaseTag, '-m', `Verified release\n\n${imageAnnotation}`, baseSha);
+      }
+    })
+  ).rejects.toThrow('no longer matches its verified object');
+
+  expect(snapshot()).toEqual({ ...before, refs: git(cwd, 'show-ref') });
+  expect(readdirSync(temporaryRoot)).toEqual([]);
+});
+
+test('returns verified no-release without changing the checkout or requiring the installed tools', async () => {
+  const sourceSha = await startHotfix();
+  const options = hotfixOptions(sourceSha);
+  unlinkSync(join(cwd, changesetsPackage));
+  const before = snapshot();
+
+  await expect(createReleaseCandidate(options)).resolves.toEqual({
+    status: 'no-release',
+    sourceSha,
+    hotfix: options.plan,
+    apps: [],
+    gitTags: [],
+    releaseCommitSubject: null,
+    releaseCommitMessage: null
+  });
+  expect(snapshot()).toEqual(before);
+});
+
+test('restores the config and removes generated inputs when Changesets hotfix versioning fails', async () => {
+  await startHotfix();
+  const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
+  write(configFile, JSON.stringify({ ...config, changelog: './missing-changelog.cjs' }));
+  commit('build: configure a missing changelog module');
+  const options = hotfixOptions(commitHotfix());
+  const before = snapshot();
+
+  await expect(createReleaseCandidate(options)).rejects.toThrow('failed during Changesets version');
+
+  expect(snapshot()).toEqual(before);
+  expect(readdirSync(temporaryRoot)).toEqual([]);
+  expect(readFileSync(join(cwd, 'node_modules/install-marker'), 'utf8')).toBe('installed once');
+});
+
+test('preserves a config concurrently replaced during hotfix versioning', async () => {
+  await startHotfix();
+  const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
+  const changedConfig = JSON.stringify({ ...config, baseBranch: 'different' });
+  write(configFile, JSON.stringify({ ...config, changelog: './changing-changelog.cjs' }));
+  write(
+    '.changeset/changing-changelog.cjs',
+    `const { writeFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    module.exports = {
+      getReleaseLine: async () => {
+        writeFileSync(join(__dirname, 'config.json'), ${JSON.stringify(changedConfig)});
+        throw new Error('Fixture changelog stopped');
+      },
+      getDependencyReleaseLine: async () => ''
+    };
+    `
+  );
+  commit('build: simulate a simultaneous config change');
+  const options = hotfixOptions(commitHotfix());
+  const before = snapshot();
+
+  await expect(createReleaseCandidate(options)).rejects.toThrow('config.json changed during release preparation');
+
+  expect(snapshot()).toEqual({
+    ...before,
+    status: 'M .changeset/config.json',
+    configFile: Buffer.from(changedConfig)
+  });
+  expect(readdirSync(temporaryRoot)).toEqual([]);
 });
 
 test('checks the installed Changesets CLI in the existing main checkout with installers blocked', async () => {

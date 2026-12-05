@@ -5,10 +5,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkCandidateWorktree } from './candidateTree.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
+import { type HotfixSelectionOptions, type HotfixVersionPlan, createHotfixReleasePlan } from './hotfixPlan.ts';
 import { isImageRegistryHost, isImageRepository, isImageRepositoryComponent } from './imageReference.ts';
 import { type Git, checkManifestVersionChange, createManifestReader } from './manifests.ts';
 
-type Options = { cwd: string; sourceSha: string; registryNamespace?: string };
+type Options = {
+  cwd: string;
+  sourceSha: string;
+  registryNamespace?: string;
+  hotfix?: { expected: HotfixVersionPlan; activeBranches: HotfixSelectionOptions['activeBranches'] };
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -28,8 +34,8 @@ const readRegistryNamespace = (namespace: string | undefined) => {
   return { host, path };
 };
 
-const readVersionedApps = (git: Git, sourceSha: string, candidateSha: string) => {
-  const readManifests = createManifestReader(git);
+const readVersionedApps = (git: Git, sourceSha: string, candidateSha: string, requireStableVersion: boolean) => {
+  const readManifests = createManifestReader(git, { requireStableVersion });
   const source = readManifests(sourceSha);
   const candidate = readManifests(candidateSha);
   if (source.size !== candidate.size) throw new Error('The candidate must preserve the source app manifests.');
@@ -86,7 +92,42 @@ const readImageApps = (
   return apps;
 };
 
-export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespace }: Options) => {
+const verifyHotfixSelection = (input: Record<string, unknown>, { hotfix, cwd, sourceSha }: Options, git: Git) => {
+  if (!hotfix) {
+    if ('hotfix' in input) throw new Error('Provide the independent hotfix selection for this preparation result.');
+    return {};
+  }
+
+  const { expected, activeBranches } = hotfix;
+  if (
+    !isDeepStrictEqual(input.hotfix, expected) ||
+    input.status !== expected.status ||
+    sourceSha !== expected.sourceSha ||
+    (expected.status === 'release' &&
+      (typeof expected.candidateSha !== 'string' || input.candidateSha !== expected.candidateSha))
+  ) {
+    throw new Error('The preparation result must match the independently trusted hotfix selection and candidate.');
+  }
+
+  const { baseTag, branchRef } = expected;
+  const verified = createHotfixReleasePlan({
+    cwd,
+    git,
+    selection: { baseTag, branchRef, sourceSha },
+    activeBranches,
+    savedAttempt:
+      expected.status === 'release' && expected.candidateSha !== null
+        ? { ...expected, candidateSha: expected.candidateSha }
+        : undefined
+  });
+  if (!isDeepStrictEqual(verified, expected)) {
+    throw new Error('The hotfix selection must match the verified release line and version.');
+  }
+  return { hotfix: verified };
+};
+
+export const readImageHandoff = (json: string, options: Options) => {
+  const { cwd, sourceSha, registryNamespace } = options;
   let input: unknown;
   try {
     input = JSON.parse(json);
@@ -100,6 +141,9 @@ export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespa
   if (sourceSha !== input.sourceSha)
     throw new Error(`The handoff source SHA must match the selected source ${sourceSha}.`);
 
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  const git = gitIn(cwd, env);
+  const selection = verifyHotfixSelection(input, options, git);
   if (input.status === 'no-release') {
     if (
       input.releaseCommitSubject !== null ||
@@ -107,19 +151,18 @@ export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespa
       'candidateSha' in input ||
       'preparationDir' in input ||
       !isDeepStrictEqual(input.gitTags, []) ||
+      (selection.hotfix !== undefined && input.apps.length !== 0) ||
       input.apps.some((app: unknown) => !isRecord(app) || app.proposedVersion !== null)
     ) {
       throw new Error('A no-release preparation result must have no proposed versions or release metadata.');
     }
-    return { status: 'no-release' as const, sourceSha };
+    return { status: 'no-release' as const, sourceSha, ...selection };
   }
 
   const { candidateSha, preparationDir } = input;
   if (typeof candidateSha !== 'string') throw new Error('Provide a full commit SHA for the candidate.');
   requireSha('candidate', candidateSha);
 
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
-  const git = gitIn(cwd, env);
   const root = git('rev-parse', '--show-toplevel').replace(/\n$/, '');
   if (preparationDir !== realpathSync(cwd) || preparationDir !== realpathSync(root)) {
     throw new Error('The preparation directory must match the selected checkout root.');
@@ -152,7 +195,7 @@ export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespa
     .some((entry) => /^[a-zS] /.test(entry));
   if (hasHiddenPaths) checkCandidateWorktree(preparationDir, env, candidateSha, new Map());
 
-  const expectedApps = readVersionedApps(git, sourceSha, candidateSha);
+  const expectedApps = readVersionedApps(git, sourceSha, candidateSha, selection.hotfix === undefined);
   const apps = readImageApps(input.apps, expectedApps, readRegistryNamespace(registryNamespace), candidateSha);
   const { releaseCommitSubject, releaseCommitMessage } = formatReleaseCommit(
     apps.map(({ packageName, version }) => ({ packageName, proposedVersion: version }))
@@ -175,6 +218,7 @@ export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespa
     releaseCommitSubject,
     releaseCommitMessage,
     gitTags,
+    ...selection,
     apps
   };
 };

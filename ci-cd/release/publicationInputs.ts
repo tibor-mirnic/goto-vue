@@ -27,9 +27,11 @@ export const verifyPublicationInputs = async (preparationJson: string, imageJson
   }
   const { images: entries, ...metadata } = manifest;
   const { apps, ...release } = handoff;
-  const { status, sourceSha, candidateSha, preparationDir } = release;
-  if (!isDeepStrictEqual(metadata, { status, sourceSha, candidateSha })) {
-    throw new Error('The image manifest must match the preparation result status, source SHA and candidate SHA.');
+  const { status, sourceSha, candidateSha, preparationDir, hotfix } = release;
+  if (!isDeepStrictEqual(metadata, { status, sourceSha, candidateSha, ...(hotfix && { hotfix }) })) {
+    throw new Error(
+      'The image manifest must match the preparation result status, source SHA, candidate SHA and hotfix selection.'
+    );
   }
   if (entries.length !== apps.length) {
     throw new Error('The image manifest must contain one ordered image for every candidate app.');

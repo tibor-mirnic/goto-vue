@@ -163,7 +163,7 @@ export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBu
     );
   }
 
-  const { status, sourceSha, candidateSha, apps } = handoff;
+  const { status, sourceSha, candidateSha, apps, hotfix } = handoff;
   const temp = mkdtempSync(join(root, 'goto-image-build-'));
   const images: CandidateImageBuild[] = [];
   try {
@@ -185,7 +185,7 @@ export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBu
         });
       }
     }
-    return { status, sourceSha, candidateSha, images };
+    return { status, sourceSha, candidateSha, ...(hotfix && { hotfix }), images };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

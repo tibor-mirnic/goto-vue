@@ -10,6 +10,7 @@ import { type HistoryCommit, firstParentHistory, gitIn, requireFullHistory, requ
 import { calculateHotfixVersion, hotfixTargetVersion, parseHotfixVersion } from './hotfixVersions.ts';
 import { mapReleaseImpact } from './impact.ts';
 import { type Git, createManifestReader, packageNamePattern, versionPattern } from './manifests.ts';
+import type { AppVersionPlan } from './versions.ts';
 
 type HotfixSelection = { baseTag: string; branchRef: string; sourceSha: string };
 type HotfixBranchBinding = { packageName: string; targetVersion: string; branchRef: string };
@@ -18,21 +19,25 @@ type HotfixLine = ReturnType<typeof readStableReleaseBase> &
   Pick<HotfixBranchBinding, 'targetVersion'>;
 type SavedHotfixAttempt = HotfixLine & { version: string; candidateSha: string };
 
-type HotfixPlanOptions = {
-  cwd: string;
+export type HotfixSelectionOptions = {
   selection: HotfixSelection;
   // The trusted runner supplies the branch bindings independently of the request.
   activeBranches: readonly HotfixBranchBinding[];
+};
+
+type HotfixPlanOptions = HotfixSelectionOptions & {
+  cwd: string;
+  git?: Git;
   savedAttempt?: SavedHotfixAttempt;
 };
 
-type HotfixVersionPlan = HotfixLine &
+export type HotfixVersionPlan = HotfixLine &
   (
     | { status: 'release'; version: string; gitTag: string; candidateSha: string | null }
     | { status: 'no-release'; version: null; gitTag: null; candidateSha: null }
   );
 
-const readBranchTip = (git: Git, branchRef: string) => {
+export const readHotfixBranchTip = (git: Git, branchRef: string) => {
   git('check-ref-format', branchRef);
   const branch = git('for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', branchRef)
     .split('\n')
@@ -46,15 +51,17 @@ const readBranchTip = (git: Git, branchRef: string) => {
 
 const versionedTag = new RegExp(`^(${packageNamePattern})-v?${versionPattern}(?:-hotfix\\.[0-9]+)?$`);
 
-const hasHotfixImpact = (
+const readHotfixContributions = (
   cwd: string,
+  git: Git,
   packageName: string,
   baseline: { sha: string; version: string },
   commits: readonly HistoryCommit[]
 ) => {
-  if (commits.length === 0) return false;
+  if (commits.length === 0) return [];
   const impact = mapReleaseImpact({
     cwd,
+    git,
     history: {
       sourceSha: commits[commits.length - 1].sha,
       apps: {
@@ -62,7 +69,9 @@ const hasHotfixImpact = (
       }
     }
   });
-  return impact.some(({ apps }) => Object.hasOwn(apps, packageName));
+  return impact.flatMap(({ sha, subject, apps }) =>
+    Object.hasOwn(apps, packageName) ? [{ sha, subject, reasons: apps[packageName] }] : []
+  );
 };
 
 const readPublishedHotfixes = (
@@ -108,7 +117,9 @@ const readPublishedHotfixes = (
     }
     verifyReleaseTag(git, sha, tag);
     verifyHotfixCommit(git, { sha, parentSha, packageName, version, previousVersion: previous.version }, manifestsAt);
-    if (!hasHotfixImpact(cwd, packageName, previous, history.slice(previous.index + 1, index))) {
+    if (
+      readHotfixContributions(cwd, git, packageName, previous, history.slice(previous.index + 1, index)).length === 0
+    ) {
       throw new Error(`Published hotfix ${tag.name} requires unreleased image impact for the selected app.`);
     }
     published.set(version, { candidateSha: sha, sourceSha: parentSha });
@@ -125,12 +136,13 @@ const readPublishedHotfixes = (
   return { published, latest: previous };
 };
 
-export const createHotfixReleasePlan = ({
+export const inspectHotfixPlan = ({
   cwd,
   selection,
   activeBranches,
+  git = gitIn(cwd),
   savedAttempt
-}: HotfixPlanOptions): HotfixVersionPlan => {
+}: HotfixPlanOptions): { plan: HotfixVersionPlan; app?: AppVersionPlan } => {
   const { baseTag, branchRef, sourceSha } = selection;
   requireSha('source', sourceSha);
   if (!branchRef.startsWith('refs/heads/')) {
@@ -140,8 +152,7 @@ export const createHotfixReleasePlan = ({
   }
   if (branchRef === 'refs/heads/main') throw new Error('Hotfix planning requires a separate branch from main.');
 
-  const git = gitIn(cwd);
-  const tip = readBranchTip(git, branchRef);
+  const tip = readHotfixBranchTip(git, branchRef);
   if (!savedAttempt && tip !== sourceSha) {
     throw new Error(`Hotfix source SHA ${sourceSha} must match the tip of ${branchRef} at ${tip}.`);
   }
@@ -181,7 +192,7 @@ export const createHotfixReleasePlan = ({
       if (release.candidateSha !== savedAttempt.candidateSha || release.sourceSha !== sourceSha) {
         throw new Error(`Published hotfix ${savedAttempt.version} conflicts with the saved source or candidate.`);
       }
-      return releasePlan(savedAttempt.version, savedAttempt.candidateSha);
+      return { plan: releasePlan(savedAttempt.version, savedAttempt.candidateSha) };
     }
     if (tip !== sourceSha) {
       throw new Error(`Saved hotfix attempt is stale. ${branchRef} advanced from ${sourceSha} to ${tip}.`);
@@ -197,13 +208,26 @@ export const createHotfixReleasePlan = ({
       `Hotfix source SHA ${sourceSha} must declare the latest verified version ${latest.version} for ${packageName}. Found ${source.manifest.version}.`
     );
   }
-  if (!hasHotfixImpact(cwd, packageName, latest, history.slice(latest.index + 1))) {
+  const contributions = readHotfixContributions(cwd, git, packageName, latest, history.slice(latest.index + 1));
+  if (contributions.length === 0) {
     if (savedAttempt) throw new Error('Saved hotfix attempt requires unreleased image impact for the selected app.');
-    return { ...line, status: 'no-release', version: null, gitTag: null, candidateSha: null };
+    return { plan: { ...line, status: 'no-release', version: null, gitTag: null, candidateSha: null } };
   }
 
   const version = calculateHotfixVersion(baseVersion, latest.sha === base.baseSha ? undefined : latest.version);
-  if (!savedAttempt) return releasePlan(version, null);
+  if (!savedAttempt) {
+    return {
+      plan: releasePlan(version, null),
+      app: {
+        packageName,
+        baselineSha: latest.sha,
+        currentVersion: latest.version,
+        proposedVersion: version,
+        bump: 'patch',
+        contributions
+      }
+    };
+  }
   if (savedAttempt.version !== version) {
     throw new Error(
       `Saved hotfix version ${savedAttempt.version} conflicts with the verified next version ${version}.`
@@ -214,5 +238,7 @@ export const createHotfixReleasePlan = ({
     { sha: savedAttempt.candidateSha, parentSha: sourceSha, packageName, version, previousVersion: latest.version },
     manifestsAt
   );
-  return releasePlan(version, savedAttempt.candidateSha);
+  return { plan: releasePlan(version, savedAttempt.candidateSha) };
 };
+
+export const createHotfixReleasePlan = (options: HotfixPlanOptions) => inspectHotfixPlan(options).plan;

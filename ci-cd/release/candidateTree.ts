@@ -15,8 +15,14 @@ import type { AppVersionPlan } from './versions.ts';
 
 export type CandidateFiles = ReadonlyMap<string, { mode: string; blob: string }>;
 
-export const readCandidateApps = (cwd: string, git: Git, sourceSha: string, apps: readonly AppVersionPlan[]) => {
-  const source = createManifestReader(git)(sourceSha);
+export const readCandidateApps = (
+  cwd: string,
+  git: Git,
+  sourceSha: string,
+  apps: readonly AppVersionPlan[],
+  manifestOptions?: Parameters<typeof parseManifest>[2]
+) => {
+  const source = createManifestReader(git, manifestOptions)(sourceSha);
   return apps.map((app) => {
     const entry = source.get(app.packageName);
     if (!entry) throw new Error(`No release app manifest for ${app.packageName} at ${sourceSha}.`);
@@ -139,7 +145,8 @@ export const checkCandidateTree = async (
   env: NodeJS.ProcessEnv,
   sourceSha: string,
   apps: ReturnType<typeof readCandidateApps>,
-  generatedPaths: readonly string[]
+  generatedPaths: readonly string[],
+  manifestOptions?: Parameters<typeof parseManifest>[2]
 ) => {
   for (const path of generatedPaths) {
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error(`Changesets did not consume ${path}.`);
@@ -162,7 +169,7 @@ export const checkCandidateTree = async (
     checkManifestVersionChange(
       path,
       manifest,
-      parseManifest(readFileSync(join(cwd, path), 'utf8'), path),
+      parseManifest(readFileSync(join(cwd, path), 'utf8'), path, manifestOptions),
       app.proposedVersion
     );
     checkChangelogFile(cwd, changelogPath, true);

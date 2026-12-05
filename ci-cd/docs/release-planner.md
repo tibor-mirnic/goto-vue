@@ -84,7 +84,7 @@ The direct command writes one JSON object to stdout and exits `0` for either out
 
 ## Hotfix versions
 
-The internal planner verifies an explicit hotfix release line and allocates its next version. Candidate preparation, publication and release CLI integration are planned.
+The internal release APIs can plan and prepare an explicit hotfix, stage its candidate image and verify the inputs to publication. Atomic Git publication, release image aliases and hotfix CLI integration are planned.
 
 A hotfix uses the next patch version after its published stable base and adds a one-based `-hotfix.N` suffix. Successive published fixes for the same app and target patch increment `N`. The following example shows how the manifest version appears in both the Git tag and the image version alias.
 
@@ -101,6 +101,8 @@ The planner starts at `.1` and walks published releases for the selected app and
 The source manifest must carry the last verified version, or the stable base version before the first hotfix. A fresh plan returns `release` with the next `version` and `gitTag` when the selected app has unreleased image impact. The same image-impact rules apply as for stable planning. At the base, at an already published candidate, or after changes without selected-app image impact, the plan returns `no-release`.
 
 A saved attempt carries the verified app, stable base tag and object IDs, patch target, branch, source SHA, version and candidate SHA. Keep that record and the candidate Git object. The internal planner reuses the original version for a verified unpublished candidate while the published branch still points at its source. It also returns the same candidate and version when the matching tag and candidate are on the selected branch, including after later commits. An advanced branch without that publication or conflicting published evidence requires a fresh plan or resolution of the conflict.
+
+Preparation verifies the plan against the trusted selection and active branch bindings. Changesets updates the selected app's manifest and changelog, and preparation leaves the one-parent candidate at detached `HEAD` with the selected branch still at the source. Save the `hotfix` record alongside the candidate. Supply the expected record and active branch bindings from trusted runner state when reading the preparation and image results. The image and publication-input stages verify the record against Git and bind the same record to the candidate staging tag and its verified digest.
 
 Planning reads the trusted snapshot and assigns a version. The planned publication step rechecks the server's branch and tag refs and settles concurrent plans by advancing the branch and creating the annotated tag in a single atomic push. After confirming Git publication, it assigns the image alias to the verified digest.
 

@@ -7,8 +7,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { type CandidateFiles, checkCandidateWorktree, type readCandidateApps } from './candidateTree.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { gitIn } from './history.ts';
+import type { HotfixVersionPlan } from './hotfixPlan.ts';
 import type { Git } from './manifests.ts';
 import type { ReleasePlan } from './plan.ts';
+
+export const readCheckoutRef = (git: Git) => {
+  const ref = git('rev-parse', '--symbolic-full-name', '--verify', 'HEAD').trim();
+  return ref === 'HEAD' ? ref : git('symbolic-ref', '--no-recurse', 'HEAD').trim();
+};
 
 const checkStagedTree = (git: Git, sourceSha: string, tree: string, files: CandidateFiles) => {
   const changes = git(
@@ -75,10 +81,19 @@ type Candidate = {
   plan: Extract<ReleasePlan, { status: 'release' }>;
   candidateApps: ReturnType<typeof readCandidateApps>;
   files: CandidateFiles;
-  headRef: string;
+  checkSource: () => string;
+  hotfix?: Extract<HotfixVersionPlan, { status: 'release' }>;
 };
 
-export const commitCandidate = ({ preparationDir, env, plan, candidateApps, files, headRef }: Candidate) => {
+export const commitCandidate = ({
+  preparationDir,
+  env,
+  plan,
+  candidateApps,
+  files,
+  checkSource,
+  hotfix
+}: Candidate) => {
   const { sourceSha, releaseCommitSubject, releaseCommitMessage, gitTags } = plan;
   const appPlans = candidateApps.map(({ app }) => app);
   const packageNames = appPlans.map(({ packageName }) => packageName);
@@ -97,6 +112,7 @@ export const commitCandidate = ({ preparationDir, env, plan, candidateApps, file
     throw new Error('The release message and ordered Git tags must match the planned apps and versions.');
   }
 
+  const headRef = checkSource();
   const git = gitIn(preparationDir, env);
   git('-c', 'core.filemode=true', '--literal-pathspecs', 'add', '--', ...files.keys());
   const tree = git('write-tree').trim();
@@ -133,13 +149,20 @@ export const commitCandidate = ({ preparationDir, env, plan, candidateApps, file
   if (git('cat-file', 'commit', candidateSha).split('\n\n').slice(1).join('\n\n') !== message) {
     throw new Error('The candidate commit did not preserve the planned release message.');
   }
-  if (git('rev-parse', '--verify', 'refs/heads/main').trim() !== sourceSha) {
-    throw new Error('The local main branch changed during candidate creation.');
-  }
-  if (git('rev-parse', '--symbolic-full-name', 'HEAD').trim() !== headRef) {
+  if (readCheckoutRef(git) !== headRef) {
     throw new Error('The release checkout switched branches during candidate creation.');
   }
-  git('update-ref', '--no-deref', '-m', 'release: prepare candidate', headRef, candidateSha, sourceSha);
+  checkSource();
+  // Keep the hotfix branch at the verified source for handoff and later publication.
+  git(
+    'update-ref',
+    '--no-deref',
+    '-m',
+    'release: prepare candidate',
+    hotfix ? 'HEAD' : headRef,
+    candidateSha,
+    sourceSha
+  );
 
   return {
     status: plan.status,
@@ -149,6 +172,7 @@ export const commitCandidate = ({ preparationDir, env, plan, candidateApps, file
     releaseCommitSubject,
     releaseCommitMessage,
     gitTags,
+    ...(hotfix && { hotfix: { ...hotfix, candidateSha } }),
     apps: candidateApps.map(({ app, path }) => ({
       packageName: app.packageName,
       directory: posix.dirname(path),

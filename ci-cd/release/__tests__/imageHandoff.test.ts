@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { formatReleaseTag } from '../evidence.ts';
+import { createHotfixReleasePlan } from '../hotfixPlan.ts';
 import { readImageHandoff } from '../imageHandoff.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -61,6 +62,61 @@ const prepare = (apps = [primary, secondary], messageApps = apps) => {
 
 const validate = (handoff: ReturnType<typeof prepare>, namespace = registryNamespace) =>
   readImageHandoff(JSON.stringify(handoff), { cwd, sourceSha: handoff.sourceSha, registryNamespace: namespace });
+
+test('binds a hotfix candidate to the independently selected app, base, branch and release attempt', () => {
+  const branchRef = 'refs/heads/customer-recovery';
+  const baseVersion = '1.4.2';
+  const targetVersion = '1.4.3';
+  const baseTag = `${primary.packageName}-v${baseVersion}`;
+  manifest(primary, '1.4.1');
+  commit('build: establish the source');
+  manifest(primary, baseVersion);
+  const baseSha = commit(`chore: release ${primary.packageName}:v${baseVersion}`);
+  git('tag', '-a', baseTag, '-m', `Image: registry.example/team/demo/web@sha256:${'c'.repeat(64)}`, baseSha);
+  git('switch', '-qc', 'customer-recovery');
+  write(`${primary.directory}/src/index.ts`, 'export const limit = 20;\n');
+  const sourceSha = commit('fix: raise the default limit');
+  const activeBranches = [{ packageName: primary.packageName, targetVersion, branchRef }];
+  const plan = createHotfixReleasePlan({
+    cwd,
+    selection: { baseTag, branchRef, sourceSha },
+    activeBranches
+  });
+  const { status, gitTag, version } = plan;
+  expect(status).toBe('release');
+  expect(version).toBe(`${targetVersion}-hotfix.1`);
+  if (!version) throw new Error('Expected a hotfix version.');
+
+  git('switch', '-q', '--detach', sourceSha);
+  manifest(primary, version);
+  write(
+    `${primary.directory}/CHANGELOG.md`,
+    `# ${primary.packageName}\n\n## ${version}\n\n- fix: raise the default limit\n`
+  );
+  const app = { ...primary, version };
+  const details = metadata([app]);
+  const candidateSha = commit(details.releaseCommitMessage);
+  const hotfix = { ...plan, status, version, gitTag, candidateSha };
+  const preparation = { status, preparationDir: cwd, sourceSha, candidateSha, apps: [app], ...details };
+  const options = { cwd, sourceSha, registryNamespace, hotfix: { expected: hotfix, activeBranches } };
+  const refs = git('show-ref', '--head');
+
+  expect(gitTag).toBe(`${primary.packageName}-${version}`);
+  expect(readImageHandoff(JSON.stringify({ ...preparation, hotfix }), options)).toEqual({
+    ...preparation,
+    hotfix,
+    apps: [{ ...app, repository: 'registry.example/team/demo/web', candidateTag: `candidate-${candidateSha}` }]
+  });
+  expect(() => readImageHandoff(JSON.stringify(preparation), options)).toThrow(/hotfix selection/i);
+  expect(() => readImageHandoff(JSON.stringify({ ...preparation, hotfix }), { cwd, sourceSha })).toThrow(
+    /hotfix selection/i
+  );
+  expect(() => readImageHandoff(JSON.stringify(preparation), { cwd, sourceSha, registryNamespace })).toThrow(/X\.Y\.Z/);
+  expect(git('show-ref', '--head')).toBe(refs);
+
+  git('tag', '-fa', baseTag, '-m', `Image: registry.example/team/demo/web@sha256:${'0'.repeat(64)}`, baseSha);
+  expect(() => readImageHandoff(JSON.stringify({ ...preparation, hotfix }), options)).toThrow(/verified app, base/i);
+});
 
 beforeEach(() => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), 'release-image-handoff-')));
@@ -125,7 +181,9 @@ test.each(['localhost:5000', '[2001:db8::1]:5000', 'REGISTRY'])(
     const app = { ...primary, packageName: 'release__web' };
     const handoff = prepare([app]);
     const namespace = `${host}/work-team/staging`;
-    expect(validate(handoff, namespace).apps).toEqual([
+    const validated = validate(handoff, namespace);
+    if (validated.status !== 'release') throw new Error('Expected a release handoff.');
+    expect(validated.apps).toEqual([
       {
         ...app,
         repository: `${namespace}/release__web`,

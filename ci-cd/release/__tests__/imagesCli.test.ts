@@ -18,6 +18,9 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
+import { createHotfixReleasePlan } from '../hotfixPlan.ts';
+import { createCandidateImageManifest } from '../imageStage.ts';
+import { createReleaseCandidate } from '../preparation.ts';
 import { verifyPublicationInputs } from '../publicationInputs.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -48,6 +51,8 @@ const git = (...args: string[]) =>
       'user.email=fixture@example.test',
       '-c',
       'commit.gpgsign=false',
+      '-c',
+      'tag.gpgsign=false',
       ...args
     ],
     { cwd, encoding: 'utf8', env: gitEnvironment, stdio: ['ignore', 'pipe', 'pipe'] }
@@ -103,7 +108,7 @@ const expectedImages = (candidateSha: string, selected: typeof apps) =>
     digest: digestOf(app.packageName, app.version)
   }));
 
-const prepare = (selected = apps) => {
+const initializeWorkspace = () => {
   write(join(cwd, 'package.json'), JSON.stringify({ name: 'sample-workspace', private: true }));
   write(join(cwd, 'pnpm-workspace.yaml'), 'packages: [apps/*]\n');
   write(join(cwd, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
@@ -128,6 +133,11 @@ const prepare = (selected = apps) => {
     mkdirSync(dirname(target), { recursive: true });
     symlinkSync(join(root, 'node_modules', dependency), target, 'dir');
   }
+  return onboardingSha;
+};
+
+const prepare = (selected = apps) => {
+  const onboardingSha = initializeWorkspace();
   for (const { directory } of selected) write(join(cwd, directory, 'src/index.ts'), 'export const count = 1;\n');
   if (!selected.length) write(join(cwd, 'README.md'), 'A fixture workspace.\n');
   const sourceSha = commit(selected.length ? 'fix: count pending jobs' : 'docs: describe the workspace');
@@ -173,6 +183,7 @@ const mode = process.env.RELEASE_FIXTURE_MODE;
 const args = process.argv.slice(2);
 const arg = (name) => args[args.indexOf(name) + 1];
 const state = (file) => join(fixture, 'registry', file);
+const tagState = (name, tag) => state(mode === 'hotfix' ? name + ':' + tag : name);
 const log = (action, name) => appendFileSync(join(fixture, 'commands'), action + ' ' + name + '\\n');
 if (basename(process.argv[1]) === 'docker') {
   assert.deepEqual(args.slice(0, 2), ['buildx', 'build']);
@@ -182,7 +193,8 @@ if (basename(process.argv[1]) === 'docker') {
   log('build', shortName);
   console.log('Buildx fixture output for ' + shortName);
   if (mode === 'fail-second' && shortName === 'web') process.exit(2);
-  assert.equal(manifest.version, '0.0.1');
+  if (mode === 'hotfix') assert.match(manifest.version, /^0[.]0[.]2-hotfix[.][12]$/);
+  else assert.equal(manifest.version, '0.0.1');
   assert.equal(existsSync(join(args.at(-1), 'dist')), false);
   assert.equal(arg('--output'), 'type=image,name=registry.example/team/' + manifest.name.slice(1)
     + ',push=true,push-by-digest=true,store=false');
@@ -206,7 +218,7 @@ if (action === 'tag') {
   const digest = reference.split('@')[1];
   const body = readFileSync(state(digest));
   if (mode === 'fail-tag') process.exit(2);
-  writeFileSync(state(name), body);
+  writeFileSync(tagState(name, tag), body);
   if (mode === 'move-first' && name === 'web') writeFileSync(state('api'), 'different manifest');
   process.exit(0);
 }
@@ -216,10 +228,11 @@ if (mode === 'lookup-error') {
   console.error('registry unavailable');
   process.exit(1);
 }
-if (existsSync(state(name))) {
-  process.stdout.write(readFileSync(state(name)));
+const candidate = reference.split(':')[1];
+if (existsSync(tagState(name, candidate))) {
+  process.stdout.write(readFileSync(tagState(name, candidate)));
 } else {
-  const endpoint = 'https://registry.example/v2/team/demo/' + name + '/manifests/' + reference.split(':')[1];
+  const endpoint = 'https://registry.example/v2/team/demo/' + name + '/manifests/' + candidate;
   if (verbose) console.error('2026/12/05 01:02:03 <-- 404 ' + endpoint + ' (1ms)');
   const code = existsSync(state(name + '-repository')) ? 'MANIFEST_UNKNOWN' : 'NAME_UNKNOWN';
   console.error('Error: fetching manifest ' + reference + ': GET ' + endpoint + ': ' + code + ': missing tag');
@@ -321,6 +334,128 @@ test.each([1, 2])('verifies publication inputs for %i selected apps using read-o
   );
   expect(publicationSnapshot()).toEqual(before);
 });
+
+test('verifies the first and second prepared hotfix images and rejects changes to their trusted selection', async () => {
+  initializeWorkspace();
+  const [app] = apps;
+  const { packageName, directory, version: baseVersion } = app;
+  const baseTag = `${packageName}-v${baseVersion}`;
+  const branch = 'customer-recovery';
+  const branchRef = `refs/heads/${branch}`;
+  const targetVersion = '0.0.2';
+  const activeBranches = [{ packageName, targetVersion, branchRef }];
+  const imageAnnotation = ({ repository, digest }: { repository: string; digest: string }) =>
+    `Image: ${repository}@${digest}`;
+  const [baseImage] = expectedImages('', [app]);
+  write(
+    join(cwd, directory, 'package.json'),
+    JSON.stringify({ name: packageName, version: baseVersion, private: true })
+  );
+  const baseSha = commit(`chore: release ${packageName}:v${baseVersion}`);
+  git('tag', '-a', baseTag, '-m', imageAnnotation(baseImage), baseSha);
+  const baseTagSha = git('rev-parse', `refs/tags/${baseTag}`);
+  git('switch', '-qc', branch);
+  vi.stubEnv('PATH', [join(fixture, 'bin'), gitEnvironment.PATH].join(delimiter));
+  vi.stubEnv('RELEASE_FIXTURE', fixture);
+  vi.stubEnv('RELEASE_FIXTURE_MODE', 'hotfix');
+  vi.stubEnv('TMPDIR', scratch);
+
+  for (const sequence of [1, 2]) {
+    const version = `${targetVersion}-hotfix.${sequence}`;
+    const gitTag = `${packageName}-${version}`;
+    const subject = `fix: handle retry ${sequence}`;
+    write(join(cwd, directory, 'src/index.ts'), `export const retries = ${sequence};\n`);
+    const sourceSha = commit(subject);
+    const selection = { baseTag, branchRef, sourceSha };
+    const plan = createHotfixReleasePlan({ cwd, selection, activeBranches });
+    if (plan.status !== 'release') throw new Error('Expected a hotfix release.');
+    const preparationResult = await createReleaseCandidate({ cwd, plan, hotfix: { selection, activeBranches } });
+    const candidateSha = git('rev-parse', 'HEAD');
+    const expected = { ...plan, candidateSha };
+    const hotfix = { expected, activeBranches };
+    const handoffOptions = { cwd, sourceSha, registryNamespace: namespace, receiptDirectory: receipts, hotfix };
+    const releaseCommitMessage = `chore: release 1 app\n\n${packageName}:v${version}`;
+    const selectedApp = { ...app, version };
+    const images = expectedImages(candidateSha, [selectedApp]);
+    const [image] = images;
+
+    expect(preparationResult).toMatchObject({ sourceSha, candidateSha, hotfix: expected, gitTags: [gitTag] });
+    expect(git('rev-list', '--parents', '-n1', candidateSha)).toBe(`${candidateSha} ${sourceSha}`);
+    expect(git('show', '-s', '--format=%B', candidateSha)).toBe(releaseCommitMessage);
+    expect(git('show', `${candidateSha}:${directory}/CHANGELOG.md`)).toContain(
+      `## ${version}\n\n### Patch Changes\n\n- ${subject}`
+    );
+    expect(git('rev-parse', branchRef)).toBe(sourceSha);
+    expect(git('rev-parse', 'refs/heads/main', `refs/tags/${baseTag}`)).toBe(`${baseSha}\n${baseTagSha}`);
+    const refs = git('show-ref', '--head');
+    const preparationJson = JSON.stringify(preparationResult);
+
+    const staged = await createCandidateImageManifest(preparationJson, {
+      ...handoffOptions,
+      builder: 'fixture-builder'
+    });
+    expect(staged).toEqual({ status: 'release', sourceSha, candidateSha, hotfix: expected, images });
+    const imageJson = JSON.stringify(staged);
+    expect(readFileSync(join(registry, `api:${image.candidateTag}`), 'utf8')).toBe(manifestFor(packageName, version));
+    await expect(verifyPublicationInputs(preparationJson, imageJson, handoffOptions)).resolves.toMatchObject({
+      releaseCommitMessage,
+      gitTags: [gitTag],
+      hotfix: expected,
+      images
+    });
+    const traceBefore = trace();
+    const withoutHotfix = JSON.stringify({ ...staged, hotfix: undefined });
+    await expect(verifyPublicationInputs(preparationJson, withoutHotfix, handoffOptions)).rejects.toThrow(
+      /hotfix selection/i
+    );
+    for (const change of [
+      { baseTag: `${packageName}-v0.0.0` },
+      { branchRef: 'refs/heads/another-branch' },
+      { packageName: '@demo/web' },
+      { version: `${targetVersion}-hotfix.9` },
+      { candidateSha: sourceSha }
+    ]) {
+      const alteredHotfix = { ...expected, ...change };
+      const alteredPreparation = JSON.stringify({ ...preparationResult, hotfix: alteredHotfix });
+      const alteredImage = JSON.stringify({ ...staged, hotfix: alteredHotfix });
+      await expect(verifyPublicationInputs(alteredPreparation, alteredImage, handoffOptions)).rejects.toThrow(
+        /hotfix selection/i
+      );
+      await expect(verifyPublicationInputs(preparationJson, alteredImage, handoffOptions)).rejects.toThrow(
+        /hotfix selection/i
+      );
+    }
+    expect(trace()).toEqual(traceBefore);
+    expect(git('show-ref', '--head')).toBe(refs);
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // Prior publication is modeled only in this fixture's local refs.
+    git('update-ref', branchRef, candidateSha, sourceSha);
+    git('tag', '-a', gitTag, '-m', imageAnnotation(image), candidateSha);
+    git('switch', '-q', branch);
+  }
+  expect(trace().filter((line) => line === 'build api')).toHaveLength(2);
+  expect(readdirSync(receipts)).toHaveLength(2);
+
+  const sourceSha = git('rev-parse', 'HEAD');
+  const selection = { baseTag, branchRef, sourceSha };
+  const plan = createHotfixReleasePlan({ cwd, selection, activeBranches });
+  expect(plan.status).toBe('no-release');
+  const noRelease = await createReleaseCandidate({ cwd, plan, hotfix: { selection, activeBranches } });
+  const options = { cwd, sourceSha, hotfix: { expected: plan, activeBranches } };
+  const preparationJson = JSON.stringify(noRelease);
+  const traceBefore = trace();
+  const staged = await createCandidateImageManifest(preparationJson, options);
+  expect(staged).toEqual({ status: 'no-release', sourceSha, hotfix: plan });
+  await expect(verifyPublicationInputs(preparationJson, JSON.stringify(staged), options)).resolves.toEqual(staged);
+  const withoutHotfix = JSON.stringify({ status: 'no-release', sourceSha });
+  await expect(verifyPublicationInputs(preparationJson, withoutHotfix, options)).rejects.toThrow(
+    /no-release image manifest/i
+  );
+  const extraApps = JSON.stringify({ ...noRelease, apps: [{ packageName, proposedVersion: null }] });
+  await expect(createCandidateImageManifest(extraApps, options)).rejects.toThrow(/no-release.*metadata/i);
+  expect(trace()).toEqual(traceBefore);
+}, 20_000);
 
 test('rejects publication inputs with mismatched SHAs or ordered image identities before resolving any tag', async () => {
   const { preparationJson, imageJson, options, candidateSha } = setupPublicationInputs();

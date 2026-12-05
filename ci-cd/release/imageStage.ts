@@ -20,7 +20,7 @@ export const createCandidateImageManifest = async (json: string, options: Option
     return handoff;
   }
 
-  const { status, sourceSha, candidateSha, preparationDir, apps } = handoff;
+  const { status, sourceSha, candidateSha, preparationDir, apps, hotfix } = handoff;
   const { cwd, builder } = options;
   const receiptDirectory = readReceiptDirectory(cwd, preparationDir, options.receiptDirectory, { writable: true });
   const receiptOptions = { receiptDirectory };
@@ -56,5 +56,5 @@ export const createCandidateImageManifest = async (json: string, options: Option
     images.push({ ...app, digest });
   }
   report?.('Completed', 'final candidate image verification', names);
-  return { status, sourceSha, candidateSha, images };
+  return { status, sourceSha, candidateSha, ...(hotfix && { hotfix }), images };
 };

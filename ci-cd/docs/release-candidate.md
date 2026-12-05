@@ -112,6 +112,16 @@ For `status: release`, the output contains these fields.
 
 On preparation failure, stop before image builds and keep stderr for diagnosis. Preparation attempts to remove the Changesets input files it created. A failure after versioning starts can leave manifest, changelog or index changes. Inspect `git status`, `git diff` and `git diff --cached`. Restore the identified tracked paths to `source_sha` in both the index and working tree with `git restore --source="$source_sha" --staged --worktree`, passing those paths after `--`. Remove any confirmed leftover generated files. Verify the clean source checkout again before retrying. If the checkout state is uncertain or remote `main` has advanced, start a fresh CI run from the trusted source.
 
+### Prepare an explicit hotfix
+
+The release modules accept a hotfix plan alongside the runner’s trusted base tag, full branch ref, source SHA and active branch bindings. The checkout can be attached to the selected maintenance branch or detached at its tip. Preparation checks the plan against the verified release line and checks the local branch tip and pinned base tag object before writing release files. An ordinary branch push or pull request remains ineligible for this path without an explicit runner selection. [Hotfix planning](release-planner.md)
+
+The same installed Changesets CLI checks the single-app patch plan and adds the allocated suffix using calculated snapshot versioning. Preparation sets the pinned source as the Changesets comparison point and enables calculated versions in the local config for the duration of the relevant command. It restores the original config bytes afterward. The candidate verification checks the exact app manifest version and changelog entry, preserves earlier changelog history, and verifies the lockfile and all other paths.
+
+The resulting one-parent candidate is checked out with detached `HEAD`. The selected local branch stays at the validated source. The preparation result carries a `hotfix` record with the verified app, base tag and object IDs, branch, source, allocated version, Git tag and candidate SHA. Keep that selection and the independently trusted candidate identity for image and publication-input verification. A verified no-release result carries the hotfix selection and has no candidate.
+
+On failure, preparation removes its generated Changesets input and restores its temporary config when the file still matches the override it wrote. Inspect and restore any partial versioning output before retrying. The ordinary `--prepare` example above still runs for `main`. Hotfix preparation and handoff verification are available through the release modules pending CLI wiring.
+
 ## Use the saved handoff
 
 For a release run, pass the saved `candidate.json` and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Keep the saved JSON and build receipts across retries. [Image command and runner prerequisites](pipeline-example.md)
