@@ -7,15 +7,16 @@ import { createCandidateImageManifest } from './release/imageStage.ts';
 import { type ReleasePlan, createReleasePlan, selectStableRelease } from './release/plan.ts';
 import { createReleaseCandidate, prepareStableRelease } from './release/preparation.ts';
 import { publishReleaseWithAliases } from './release/publication.ts';
+import { checkStableSourceRef } from './release/stableBranch.ts';
 
 export { type ReleaseHistory, type ReleasePlan, createReleasePlan, readReleaseHistory };
 export { type CommitImpact, mapReleaseImpact } from './release/impact.ts';
 export { type AppVersionPlan, calculateReleaseVersions } from './release/versions.ts';
 
 const usage = [
-  'Usage: vpx --silent ci-cd/release.ts [--source-sha <full SHA>] [--onboarding-sha <full SHA>] [--prepare [--source-ref refs/heads/main]]',
-  '       vpx --silent ci-cd/release.ts --images <preparation.json> --source-sha <full SHA> [--source-ref refs/heads/main] [--registry-namespace <host/prefix>] [--receipt-dir <directory>] [--builder <name>]',
-  '       vpx --silent ci-cd/release.ts --publish <preparation.json> <verified-images.json> --source-sha <full SHA> [--source-ref refs/heads/main] [--registry-namespace <host/prefix>] [--receipt-dir <directory>]',
+  'Usage: vpx --silent ci-cd/release.ts [--source-sha <full SHA>] [--onboarding-sha <full SHA>] [--prepare [--source-ref <full branch ref>]]',
+  '       vpx --silent ci-cd/release.ts --images <preparation.json> --source-sha <full SHA> [--source-ref <full branch ref>] [--registry-namespace <host/prefix>] [--receipt-dir <directory>] [--builder <name>]',
+  '       vpx --silent ci-cd/release.ts --publish <preparation.json> <verified-images.json> --source-sha <full SHA> [--source-ref <full branch ref>] [--registry-namespace <host/prefix>] [--receipt-dir <directory>]',
   'Image and publication releases require --registry-namespace and --receipt-dir. No-release results require neither.',
   'For explicit hotfixes, pass --hotfix-context <trusted.json>, --source-sha <full SHA> and --source-ref <full branch ref>.',
   'A fresh hotfix publish requires --hotfix-owners <protected.json> under the runner ownership lock.'
@@ -82,11 +83,6 @@ const runRelease = async (args: string[]) => {
     if (sourceRef !== undefined && hotfixPath === undefined) {
       if (!values.prepare && handoff === undefined)
         throw new Error('--source-ref requires --prepare, --images or --publish.');
-      if (sourceRef !== 'refs/heads/main') {
-        throw new Error(
-          'Stable releases require --source-ref refs/heads/main. For a hotfix, provide --hotfix-context.'
-        );
-      }
     }
     if (handoff === undefined && (values['registry-namespace'] !== undefined || values['receipt-dir'] !== undefined)) {
       throw new Error('--registry-namespace and --receipt-dir require --images or --publish.');
@@ -103,6 +99,12 @@ const runRelease = async (args: string[]) => {
     }
     stage = undefined;
     const cwd = process.cwd();
+    if (sourceRef !== undefined && !hotfix) {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+      const git = gitIn(cwd, env);
+      sourceSha ??= git('rev-parse', '--verify', 'HEAD^{commit}').trim();
+      checkStableSourceRef(git, sourceSha, sourceRef);
+    }
     const report = (state: 'Starting' | 'Completed', name: string, packageNames?: readonly string[]) => {
       stage = state === 'Starting' ? name : undefined;
       const apps = packageNames?.length ? ` (${packageNames.join(', ')})` : '';

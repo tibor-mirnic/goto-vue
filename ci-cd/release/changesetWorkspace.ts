@@ -16,11 +16,6 @@ const readTreeFile = (git: Git, sha: string, path: string, entry: string) => {
   return git('cat-file', 'blob', object);
 };
 
-export const readRegularSourceFile = (git: Git, sha: string, path: string) => {
-  const entry = git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', path).split('\t', 1)[0];
-  return entry ? readTreeFile(git, sha, path, entry) : undefined;
-};
-
 export const getReleasePackages = async (cwd: string): Promise<Packages> => {
   for (const path of ['package.json', workspacePath]) {
     if (!lstatSync(join(cwd, path), { throwIfNoEntry: false })?.isFile()) {

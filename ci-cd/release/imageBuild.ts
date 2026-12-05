@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 
 import { gitIn } from './history.ts';
 import { readImageHandoff } from './imageHandoff.ts';
+import { dockerfileForApp, readReleaseConfig } from './releaseConfig.ts';
 
 type Candidate = Extract<ReturnType<typeof readImageHandoff>, { status: 'release' }>;
 type App = Candidate['apps'][number];
@@ -201,6 +202,7 @@ export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBu
   }
 
   const { status, sourceSha, candidateSha, apps, hotfix } = handoff;
+  const config = readReleaseConfig(git, sourceSha);
   const temp = mkdtempSync(join(root, 'goto-image-build-'));
   const images: CandidateImageBuild[] = [];
   try {
@@ -209,8 +211,9 @@ export const buildImageHandoff = async (handoff: Candidate, { cwd, builder, onBu
     const metadata = join(temp, 'build.json');
     for (const app of apps) {
       try {
-        const dockerfile = checkContextFile(context, `${app.directory}/Dockerfile`);
-        checkContextFile(context, `${app.directory}/Dockerfile.dockerignore`, true);
+        const path = dockerfileForApp(config, app.directory);
+        const dockerfile = checkContextFile(context, path);
+        checkContextFile(context, `${path}.dockerignore`, true);
         await runBuild(context, dockerfile, metadata, app.repository, env, builder);
         const image = { candidateSha, ...app, digest: readBuildDigest(metadata) };
         rmSync(metadata);

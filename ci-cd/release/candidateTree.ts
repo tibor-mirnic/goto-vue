@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -27,9 +27,10 @@ export const readCandidateApps = (
     if (!entry) throw new Error(`No release app manifest for ${app.packageName} at ${sourceSha}.`);
     const { path, manifest } = entry;
     const manifestFile = join(cwd, path);
+    const directory = dirname(manifestFile);
     if (
-      !lstatSync(join(cwd, 'apps')).isDirectory() ||
-      !lstatSync(dirname(manifestFile)).isDirectory() ||
+      !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ||
+      realpathSync(directory) !== directory ||
       !lstatSync(manifestFile).isFile() ||
       readFileSync(manifestFile, 'utf8') !== git('cat-file', 'blob', `${sourceSha}:${path}`)
     ) {

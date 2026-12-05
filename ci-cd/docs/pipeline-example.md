@@ -32,7 +32,7 @@ jobs:
 
   release:
     needs: [lint, test]
-    if: event.kind == push and event.ref == refs/heads/main
+    if: event.kind == push and event.ref == settings.STABLE_REF
     env:
       source_sha: event.sha
       source_ref: event.ref
@@ -102,7 +102,9 @@ jobs:
 
 The host suites run sequentially against the shared build outputs with the mock flag enabled at build and startup. [Host E2E commands](../../README.md#host-end-to-end-tests)
 
-Point local `main` at the selected commit before preparation. Pass `--onboarding-sha` while an app needs the baseline. A push to `main` provides the trusted ref and SHA. A pull request targeting `main` is ineligible. Preparation returns `no-release` when no version bumps are needed, ending the run before registry login. [Candidate prerequisites](release-candidate.md)
+Set `STABLE_REF` in protected pipeline settings to the full authorized branch ref, typically `refs/heads/main`. The CLI resolves the expected stable ref from the selected commit’s Changesets `baseBranch`, which defaults to `main`. When moving stable releases to another branch, update the committed `baseBranch`, the protected runner setting and the Git host’s branch rules together. The authorized push event supplies the source ref and SHA. Point the local authorized branch at that SHA before preparation. A pull request targeting the stable branch is ineligible.
+
+Pass `--onboarding-sha` while an app needs the baseline. Preparation returns `no-release` when no version bumps are needed, ending the run before registry login. [Candidate prerequisites](release-candidate.md)
 
 ## Explicit hotfix release
 
@@ -131,7 +133,7 @@ jobs:
     if: >-
       trusted_hotfix_selection exists and event.kind == push
       and event.ref starts_with refs/heads/
-      and event.ref != refs/heads/main
+      and event.ref != settings.STABLE_REF
       and event.ref == trusted_hotfix_selection.branch_ref
       and event.sha == trusted_hotfix_selection.source_sha
     env:
@@ -197,7 +199,7 @@ jobs:
         save_on_success: published-release
 ```
 
-The hotfix attempt file combines the original protected context with the candidate SHA read directly from detached `HEAD` immediately after successful preparation. The runner writes and protects this file before handing off preparation and image JSON to later steps. Retain the attempt file with the original trusted source and branch across retries. Restrict writes to the trusted runner and keep all these files outside the checkout. The image and publication commands reconstruct the expected hotfix record from those inputs and Git, then compare it to the supplied handoffs. For an explicit no-release handoff, pass the original context without a candidate SHA. [Hotfix numbering and integration into main](release-planner.md#hotfix-versions)
+The hotfix attempt file combines the original protected context with the candidate SHA read directly from detached `HEAD` immediately after successful preparation. The runner writes and protects this file before handing off preparation and image JSON to later steps. Retain the attempt file with the original trusted source and branch across retries. Restrict writes to the trusted runner and keep all these files outside the checkout. The image and publication commands reconstruct the expected hotfix record from those inputs and Git, then compare it to the supplied handoffs. For an explicit no-release handoff, pass the original context without a candidate SHA. [Hotfix numbering and integration](release-planner.md#hotfix-versions)
 
 Supply `--hotfix-owners` from the runner's current protected maintenance-line policy as a JSON object containing `activeBranches` in the same format as the selection context. Read or export that policy under the same lock used for ownership changes. Hold the lock through the publication command so ownership cannot change between its check and the atomic push. The command reads the current file after image alias preflight, immediately before a fresh hotfix push. Exactly one entry for the selected app and target patch must name the selected branch. Missing, invalid, ambiguous or reassigned ownership stops a fresh push.
 
@@ -300,6 +302,10 @@ Configure a single push destination for `origin` and credentials authorized to p
 
 Set `REGISTRY_NAMESPACE` to the registry host followed by a lowercase repository prefix, such as `registry.example.com/team/staging`. A single-label registry host requires an explicit port, as in `registry:5000/team`. The spelling `localhost` also works without a port. Use brackets around IPv6 addresses, as in `[::1]:5000/team`.
 
+The source commit defines deployable apps, Dockerfiles, repository suffixes, Git metadata identity and image impact inputs. Keep the triggering ref and SHA, registry namespace and credentials, receipts and hotfix inputs in runner-controlled settings or storage. [Release configuration](release-planner.md#release-configuration)
+
 Successful release commands write one JSON object to stdout and send progress to stderr. A failure exits nonzero with empty stdout. The image result has `status: release`, `sourceSha`, `candidateSha` and ordered `images`. The publication result has `status: completed` after Git and every alias are verified. Each image includes its `repository` and `digest`, and publication adds its exact `gitTag` and `versionAlias`. Use `<repository>@<digest>` for deployment. Hotfix results carry the verified `hotfix` record. Explicit no-release image and publication calls return `status: no-release` and the selected source without Git remote or registry access.
+
+An image with a repository suffix different from the package-derived default includes `repositoryPath` in both results. The completed publication also records `registryNamespace` when it contains such an image, and records `stableRef` when the source config selects a branch other than `refs/heads/main`. Retain the publication JSON as written for deployment and promotion.
 
 After an image failure, rerun image verification with the same checkout, preparation JSON, registry namespace and receipts. A retry uses the retained build digest to verify an existing candidate tag and resumes incomplete work. After a publication failure, rerun `ci-cd:release:publish` with the same saved preparation and image results, checkout, source, registry namespace and receipts. For a hotfix, also reuse the selected branch and the protected attempt context. When the retry may still need to push, take the ownership lock and supply the current ownership file. The publication retry recognizes confirmed Git publication, including when the branch has advanced, and completes any missing image aliases from the original digests. [Failure and retry behavior](README.md#failure-and-retry-behavior)

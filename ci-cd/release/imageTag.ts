@@ -42,6 +42,7 @@ const imageIdentity = ({
   directory,
   version,
   repository,
+  repositoryPath,
   candidateTag
 }: CandidateImage) => ({
   candidateSha,
@@ -49,6 +50,7 @@ const imageIdentity = ({
   directory,
   version,
   repository,
+  ...(repositoryPath !== undefined && { repositoryPath }),
   candidateTag
 });
 

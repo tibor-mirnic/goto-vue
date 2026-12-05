@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
@@ -65,6 +66,65 @@ test('retains only the published apps, ordered with exact versions, Git tags and
   });
 });
 
+const registryNamespace = 'registry.example:5000/team';
+const customWeb = {
+  ...web,
+  directory: 'services/admin',
+  repositoryPath: 'products/control-panel',
+  repository: `${registryNamespace}/products/control-panel`,
+  versionAlias: `${registryNamespace}/products/control-panel:${web.version}`
+};
+
+test('reads deployments with both default and custom app repositories directly from protected evidence', () => {
+  expect(read({ ...stable, registryNamespace, images: [api, customWeb] })).toMatchObject({
+    status: 'completed',
+    images: [
+      { ...api, imageReference: `${api.repository}@${api.digest}` },
+      { ...customWeb, imageReference: `${customWeb.repository}@${customWeb.digest}` }
+    ]
+  });
+});
+
+test.each([
+  ['missing namespace', { ...stable, images: [api, customWeb] }, /registry namespace/i],
+  [
+    'repo outside the namespace',
+    { ...stable, registryNamespace: `${registryNamespace}/another`, images: [customWeb] },
+    /repository/i
+  ],
+  [
+    'non-relative override',
+    { ...stable, registryNamespace, images: [{ ...customWeb, repositoryPath: '../control-panel' }] },
+    /repository/i
+  ],
+  [
+    'duplicate custom repository',
+    {
+      ...stable,
+      registryNamespace,
+      images: [
+        api,
+        {
+          ...customWeb,
+          repositoryPath: 'demo/api',
+          repository: api.repository,
+          versionAlias: `${api.repository}:${customWeb.version}`
+        }
+      ]
+    },
+    /duplicate image repository/i
+  ],
+  [
+    'escaping directory',
+    { ...stable, registryNamespace, images: [{ ...customWeb, directory: 'services/../admin' }] },
+    /directory/i
+  ]
+])('rejects protected image evidence with %s before any target call', (_label, publication, message) => {
+  const target = vi.fn();
+  expect(() => callTargets(publication, target)).toThrow(message);
+  expect(target).not.toHaveBeenCalled();
+});
+
 test('preserves the verified single-app hotfix and its exact published version', () => {
   const publication = {
     ...stable,
@@ -74,6 +134,58 @@ test('preserves the verified single-app hotfix and its exact published version',
   expect(read(publication)).toEqual({
     ...publication,
     images: [{ ...hotfixImage, imageReference: `registry.example:5000/team/demo/web@sha256:${'3'.repeat(64)}` }]
+  });
+});
+
+test('validates published hotfix branch separation against the protected stable ref', () => {
+  const stableRef = 'refs/heads/delivery';
+  const publication = {
+    ...stable,
+    stableRef,
+    hotfix: { ...hotfix, branchRef: 'refs/heads/main' },
+    images: [hotfixImage]
+  };
+
+  expect(read(publication)).toMatchObject(publication);
+  expect(() => read({ ...publication, hotfix: { ...hotfix, branchRef: stableRef } })).toThrow(/maintenance branch/i);
+  expect(() => read({ ...publication, stableRef: 'refs/pull/7/merge' })).toThrow(/stable branch/i);
+});
+
+test('reads a custom hotfix publication with standalone Node in a directory without installed packages', () => {
+  cpSync(new URL('../../', import.meta.url), join(directory, 'ci-cd'), { recursive: true });
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({ type: 'module' }));
+  const published = {
+    ...stable,
+    stableRef: 'refs/heads/delivery',
+    registryNamespace,
+    hotfix: { ...hotfix, branchRef: 'refs/heads/main' },
+    images: [
+      {
+        ...hotfixImage,
+        directory: customWeb.directory,
+        repositoryPath: customWeb.repositoryPath,
+        repository: customWeb.repository,
+        versionAlias: `${customWeb.repository}:${hotfixImage.version}`
+      }
+    ]
+  };
+  writeFileSync(publicationPath, JSON.stringify(published));
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      'import { readPublishedRelease } from "./ci-cd/deploy/publishedRelease.ts"; console.log(JSON.stringify(readPublishedRelease(process.argv[1])));',
+      publicationPath
+    ],
+    { cwd: directory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: undefined, NODE_PATH: undefined } }
+  );
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    ...published,
+    images: [{ ...published.images[0], imageReference: `${customWeb.repository}@${hotfixImage.digest}` }]
   });
 });
 

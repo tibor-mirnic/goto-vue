@@ -44,7 +44,7 @@ const withStableSelection = async <Result>(
   report?.('Completed', 'image impact', Array.from(new Set(impact.flatMap(({ apps }) => Object.keys(apps)))).sort());
 
   report?.('Starting', 'release version calculation');
-  const changes = await groupReleaseChanges({ history, impact });
+  const changes = await groupReleaseChanges({ cwd: options.cwd, history, impact });
   const result = await inspect({ history, changes });
   report?.(
     'Completed',

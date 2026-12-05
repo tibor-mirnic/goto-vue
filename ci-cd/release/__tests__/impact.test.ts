@@ -5,6 +5,12 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { createReleasePlan, mapReleaseImpact, readReleaseHistory } from '../../release.ts';
+import {
+  dockerfileForApp,
+  isReleaseAppDirectory,
+  isRepositoryRelativePath,
+  readReleaseConfig
+} from '../releaseConfig.ts';
 
 const api = '@sample/backend';
 const nuxt = '@sample/server-rendered';
@@ -378,6 +384,232 @@ test('counts app public assets even if their names look like docs, tests, or sto
   expect(impact(sourceSha)[0].apps[vite]).toEqual(assets.sort().map((path) => ({ kind: 'app', path })));
 });
 
+test('discovers apps enabled by a config-only commit and applies path exceptions to their public assets', () => {
+  const worker = '@sample/worker';
+  write('pnpm-workspace.yaml', 'packages: ["apps/*", "packages/*/*", "services/**"]\n');
+  onboardingSha = commit('chore: track service workspace packages');
+  manifest('services/region/worker', worker, { version: '1.2.3' });
+  const before = commit();
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, apps: { include: ['apps/*', 'services/**'] } }));
+  const enabled = commit();
+  const asset = 'services/region/worker/public/settings.test.js';
+  write(asset);
+  const sourceSha = commit();
+  manifest('services/region/worker', '@sample/worktree');
+  write('ci-cd/release.yaml', 'invalid uncommitted contents');
+
+  const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
+  expect(history.apps[worker]).toMatchObject({ baselineSha: before, currentVersion: '1.2.3' });
+  expect(appsByCommit(sourceSha)).toEqual([
+    [before, []],
+    [enabled, [worker]],
+    [sourceSha, [worker]]
+  ]);
+  expect(impact(sourceSha).at(-1)?.apps[worker]).toEqual([{ kind: 'app', path: asset }]);
+});
+
+test('selects only the app whose effective image repository changed', () => {
+  write(
+    'ci-cd/release.yaml',
+    JSON.stringify({ schemaVersion: 1, images: { repositories: { [api]: 'products/backend' } } })
+  );
+  const sourceSha = commit();
+
+  expect(impact(sourceSha)[0].apps).toEqual({ [api]: [{ kind: 'app', path: 'ci-cd/release.yaml' }] });
+});
+
+test('uses effective release settings and limits configured inputs to the apps that load them', () => {
+  const configPath = 'ci-cd/release.yaml';
+  write(
+    configPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      apps: { include: ['apps/*'], exclude: ['apps/*-e2e'] },
+      images: { dockerfile: '{appDir}/Dockerfile', repositories: { [api]: 'sample/backend' } },
+      git: { identity: { name: 'Release Automation', email: 'automation@example.test' } },
+      impact: { sharedInputs: [], appInputs: [] }
+    })
+  );
+  const defaults = commit();
+  write('.dockerignore', 'ci-cd/shared.md\n');
+  write('apps/api/Dockerfile.dockerignore', 'ci-cd/release.yaml\n');
+  const ignore = commit();
+  write(
+    configPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      images: { repositories: { [api]: 'products/backend' } },
+      impact: {
+        sharedInputs: ['ci-cd/shared.md'],
+        appInputs: [{ apps: ['apps/api'], paths: ['artifacts/backend/**'] }]
+      }
+    })
+  );
+  const configured = commit();
+  write('ci-cd/shared.md');
+  const shared = commit();
+  write('artifacts/backend/schema.json');
+  const sourceSha = commit();
+  const results = impact(sourceSha);
+
+  expect(appsByCommit(sourceSha)).toEqual([
+    [defaults, []],
+    [ignore, [api, vite, nuxt]],
+    [configured, [api, vite, nuxt]],
+    [shared, [api]],
+    [sourceSha, [api]]
+  ]);
+  expect(results.at(-1)?.apps[api]).toEqual([{ kind: 'app', path: 'artifacts/backend/schema.json' }]);
+});
+
+test('attributes a configured Dockerfile and its overriding ignore rules to the matching app', () => {
+  const dockerfile = 'ci-cd/containers/apps/api/Buildfile';
+  write('.dockerignore', 'ci-cd/\n');
+  write(
+    'ci-cd/release.yaml',
+    JSON.stringify({ schemaVersion: 1, images: { dockerfile: 'ci-cd/containers/{appDir}/Buildfile' } })
+  );
+  onboardingSha = commit('chore: configure container paths');
+  write(dockerfile, 'FROM scratch\n');
+  write(`${dockerfile}.dockerignore`, 'ci-cd/\n');
+  const sourceSha = commit();
+
+  expect(impact(sourceSha)[0].apps).toEqual({
+    [api]: [
+      { kind: 'app', path: dockerfile },
+      { kind: 'app', path: `${dockerfile}.dockerignore` }
+    ]
+  });
+});
+
+test('counts a legacy Dockerfile ignore path as an ordinary input when using a Containerfile', () => {
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, images: { dockerfile: '{appDir}/Containerfile' } }));
+  write('apps/api/Containerfile', 'FROM scratch\n');
+  onboardingSha = commit('chore: select the Containerfile');
+  const path = 'apps/api/Dockerfile.dockerignore';
+  write(path);
+  const sourceSha = commit();
+
+  expect(impact(sourceSha)[0].apps).toEqual({ [api]: [{ kind: 'app', path }] });
+});
+
+test('counts another app’s active Dockerfile as an explicit context input when the Docker rules allow it', () => {
+  const apiDockerfile = 'ci-cd/containers/apps/api/Containerfile';
+  const nuxtDockerfile = 'ci-cd/containers/apps/nuxt/Containerfile';
+  write(
+    'ci-cd/release.yaml',
+    JSON.stringify({
+      schemaVersion: 1,
+      images: { dockerfile: 'ci-cd/containers/{appDir}/Containerfile' },
+      impact: { sharedInputs: [nuxtDockerfile], appInputs: [{ apps: ['apps/vite'], paths: [apiDockerfile] }] }
+    })
+  );
+  write('.dockerignore', 'ci-cd/containers/\n');
+  write('ci-cd/containers/apps/vite/Containerfile.dockerignore', '');
+  for (const path of [apiDockerfile, nuxtDockerfile]) write(path, 'FROM scratch\n');
+  onboardingSha = commit('chore: configure container paths and input rules');
+
+  write(apiDockerfile, 'FROM scratch\n# updated app input\n');
+  const appChange = commit();
+  write(nuxtDockerfile, 'FROM scratch\n# updated shared input\n');
+  const sourceSha = commit();
+
+  expect(appsByCommit(sourceSha)).toEqual([
+    [appChange, [api, vite]],
+    [sourceSha, [vite, nuxt]]
+  ]);
+  expect(impact(sourceSha)[1].apps[vite]).toEqual([{ kind: 'workspace', path: nuxtDockerfile }]);
+});
+
+test('preserves literal historical app directories and Docker paths with punctuation', () => {
+  const directory = 'apps/client (EU) [v2] $&';
+  const name = '@sample/client-eu';
+  manifest(directory, name);
+  const sourceSha = commit();
+
+  expect(readReleaseHistory({ cwd, sourceSha, onboardingSha }).apps[name].currentVersion).toBe('0.0.0');
+  expect(impact(sourceSha)[0].apps[name]).toEqual([{ kind: 'app', path: `${directory}/package.json` }]);
+  expect(isRepositoryRelativePath(directory)).toBe(true);
+  expect(dockerfileForApp(readReleaseConfig(git, sourceSha), directory)).toBe(`${directory}/Dockerfile`);
+});
+
+test.each([
+  '../example',
+  'apps/.. /example',
+  'apps//example',
+  '/apps/example',
+  'apps\\example',
+  'C:/apps',
+  'apps/.Git'
+])('rejects an unsafe literal repository path %s', (path) => {
+  expect(isRepositoryRelativePath(path)).toBe(false);
+});
+
+test('reports an unsafe checkout path when it matches release app discovery', () => {
+  const config = readReleaseConfig(git, onboardingSha);
+
+  expect(() => isReleaseAppDirectory(config, 'apps/client:eu')).toThrow(
+    'Unsafe release app directory "apps/client:eu".'
+  );
+  expect(isReleaseAppDirectory(config, 'packages/client:eu')).toBe(false);
+});
+
+test('rejects a directory where a configured app manifest should be', () => {
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, apps: { include: ['services/*'] } }));
+  write('services/worker/package.json/fixture');
+  const sourceSha = commit();
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(
+    `App manifest ${sourceSha}:services/worker/package.json must be a regular file.`
+  );
+});
+
+test('loads a valid Git identity from the requested commit despite a dirty configuration file', () => {
+  const identity = { name: 'Example Release Automation', email: 'automation+releases@example.test' };
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, git: { identity } }));
+  const sourceSha = commit();
+  write('ci-cd/release.yaml', 'invalid uncommitted contents');
+
+  expect(readReleaseConfig(git, sourceSha).git.identity).toEqual(identity);
+  expect(readReleaseConfig(git, onboardingSha).git.identity).toEqual({
+    name: 'Goto Release',
+    email: 'release@goto-vue.invalid'
+  });
+});
+
+test.each([
+  [{ schemaVersion: 2 }, 'schemaVersion'],
+  [{ app: ['apps/*'] }, 'release.app'],
+  [{ apps: { include: 'apps/*' } }, 'apps.include'],
+  [{ apps: { exclude: ['assets/../apps/*'] } }, 'apps.exclude'],
+  [{ apps: { include: ['/apps/**'] } }, 'apps.include'],
+  [{ images: { dockerfile: '{appDir}/../Dockerfile' } }, 'images.dockerfile'],
+  [{ images: { dockerfile: '{appDir}/.. /Dockerfile' } }, 'images.dockerfile'],
+  [{ images: { dockerfile: '{appDir}/{unknown}' } }, 'images.dockerfile'],
+  [{ images: { repositories: { [api]: 'registry.example.test:5000/team/api' } } }, 'images.repositories'],
+  [{ images: { repositories: { [api]: 'team/api,push=false' } } }, 'images.repositories'],
+  [{ git: { identity: { name: 'Release\nOperator', email: 'operator@example.test' } } }, 'git.identity.name'],
+  [{ git: { identity: { name: 'Release Operator', email: 'operator@example.test>\n' } } }, 'git.identity.email'],
+  [{ impact: { sharedInputs: ['config\\secrets'] } }, 'impact.sharedInputs'],
+  [{ impact: { appInputs: [{ apps: ['apps/*'], paths: ['../../input'] }] } }, 'impact.appInputs[0].paths']
+])('rejects an invalid committed release policy setting %# (%s)', (settings, field) => {
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, ...settings }));
+  const sourceSha = commit();
+
+  expect(() => readReleaseConfig(git, sourceSha)).toThrow(`${sourceSha}:ci-cd/release.yaml:`);
+  expect(() => readReleaseConfig(git, sourceSha)).toThrow(field);
+});
+
+test('requires a regular file for committed release policy', () => {
+  write('ci-cd/alternative.yaml', 'schemaVersion: 1\n');
+  symlinkSync('alternative.yaml', join(cwd, 'ci-cd/release.yaml'));
+  const sourceSha = commit();
+
+  expect(() => readReleaseConfig(git, sourceSha)).toThrow(
+    `Expected a regular file at ${sourceSha}:ci-cd/release.yaml.`
+  );
+});
+
 test('reads pnpm package patterns and follows catalog, optional alias, and peer workspace references', () => {
   const kit = '@sample/kit';
   write('pnpm-workspace.yaml', 'packages: [apps/*, "modules/*", "!modules/fixture"]\n');
@@ -569,7 +801,7 @@ test('reuses adjacent workspace snapshots and reads the actual parent across a h
   const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
   const treeShas: string[] = [];
   const trackedGit = (...args: string[]) => {
-    if (args[0] === 'ls-tree' && args[2] === '-rz') treeShas.push(args[3]);
+    if (args[0] === 'ls-tree' && args[1] === '--full-tree') treeShas.push(args[3]);
     return git(...args);
   };
   const linear = mapReleaseImpact({ cwd, history, git: trackedGit });

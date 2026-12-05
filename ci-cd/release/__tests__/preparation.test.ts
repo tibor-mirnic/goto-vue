@@ -550,6 +550,33 @@ test('uses the full main branch ref when a tag also has that name', async () => 
   expect(git(cwd, 'rev-parse', 'refs/tags/main')).toBe(tag);
 });
 
+test('prepares from the committed stable branch and gives independent attempts the committed identity', async () => {
+  const source = await fixturePlan({ versionFixture: true });
+  const identity = { name: 'Sample Release Bot', email: 'release@example.test' };
+  const branchRef = 'refs/heads/releases/stable';
+  const config = JSON.parse(readFileSync(join(cwd, configFile), 'utf8'));
+  write(configFile, JSON.stringify({ ...config, baseBranch: 'releases/stable' }));
+  write('ci-cd/release.yaml', JSON.stringify({ schemaVersion: 1, git: { identity } }));
+  source.sourceSha = commit('ci: configure stable releases');
+  git(cwd, 'branch', 'releases/stable', source.sourceSha);
+
+  await expect(prepareStableCandidate({ cwd, source, sourceRef: mainRef })).rejects.toThrow(branchRef);
+  git(cwd, 'switch', '-q', '--detach', source.sourceSha);
+  vi.stubEnv('GIT_COMMITTER_NAME', 'Unrelated Runner');
+  const first = await prepareStableCandidate({ cwd, source, sourceRef: branchRef });
+  const candidateSha = git(cwd, 'rev-parse', 'HEAD');
+  const author = git(cwd, 'show', '-s', '--format=%an <%ae>%n%cn <%ce>', candidateSha);
+  const expected = `${identity.name} <${identity.email}>`;
+  expect(author).toBe(`${expected}\n${expected}`);
+  expect(first).toMatchObject({ candidateSha });
+  git(cwd, 'reset', '-q', '--hard', source.sourceSha);
+  vi.stubEnv('GIT_COMMITTER_NAME', 'Different Runner');
+
+  const retry = await prepareStableCandidate({ cwd, source, sourceRef: branchRef });
+  expect(retry).toMatchObject({ candidateSha });
+  expect(git(cwd, 'rev-parse', branchRef, mainRef)).toBe(`${source.sourceSha}\n${source.sourceSha}`);
+});
+
 test('rejects a clean main checkout when HEAD has moved since planning', async () => {
   const source = await fixturePlan();
   write('README.md', 'Updated guide\n');
@@ -698,7 +725,7 @@ test('leaves the source checkout unchanged on invalid Changesets config', async 
   const before = snapshot();
 
   await expect(prepareStableCandidate({ cwd, source: { ...source, sourceSha } })).rejects.toThrow(
-    'failed during Changesets version'
+    `failed during release checkout for "${sourceSha}". Invalid JSON in ${sourceSha}:${configFile}.`
   );
   expect(readdirSync(temporaryRoot)).toEqual([]);
   expect(snapshot()).toEqual(before);

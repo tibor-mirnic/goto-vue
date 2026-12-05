@@ -15,12 +15,19 @@ export type Candidate = {
   gitTags: string[];
 };
 
-export type Image = Candidate['apps'][number] & { repository: string; candidateTag: string; digest: string };
+export type Image = Candidate['apps'][number] & {
+  repository: string;
+  repositoryPath?: string;
+  candidateTag: string;
+  digest: string;
+};
 
 export type VerifiedImages = Pick<Candidate, 'status' | 'sourceSha' | 'candidateSha'> & { images: Image[] };
 
 export type PublishedRelease = Pick<Candidate, 'sourceSha' | 'candidateSha'> & {
   status: 'completed';
+  stableRef?: string;
+  registryNamespace?: string;
   images: (Image & { gitTag: string; versionAlias: string })[];
 };
 

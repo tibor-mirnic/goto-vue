@@ -14,6 +14,8 @@ import {
   isImageRepositoryComponent
 } from './imageReference.ts';
 import { type Git, checkManifestVersionChange, createManifestReader } from './manifests.ts';
+import { readReleaseConfig, repositoryPathForApp } from './releaseConfig.ts';
+import { defaultStableBranchRef, readStableBranchRef } from './stableBranch.ts';
 
 type Options = {
   cwd: string;
@@ -37,7 +39,7 @@ const readRegistryNamespace = (namespace: string | undefined) => {
   ) {
     throw new Error('Provide an image registry namespace with an explicit host and repository prefix.');
   }
-  return { host, path };
+  return `${host}/${path}`;
 };
 
 const readVersionedApps = (git: Git, sourceSha: string, candidateSha: string, requireStableVersion: boolean) => {
@@ -57,19 +59,36 @@ const readVersionedApps = (git: Git, sourceSha: string, candidateSha: string, re
     versions.push({ packageName, path, manifest, expectedVersion: version });
   }
   if (requireStableVersion) verifyReleaseChanges(git, { sha: candidateSha, parentSha: sourceSha }, versions);
-  return versions
+  const apps = versions
     .map(({ packageName, path, expectedVersion: version }) => ({
       packageName,
       directory: posix.dirname(path),
       version
     }))
     .sort((left, right) => left.packageName.localeCompare(right.packageName, 'en'));
+  return { apps, packageNames: source.keys() };
+};
+
+const readRepositoryPaths = (config: ReturnType<typeof readReleaseConfig>, packageNames: Iterable<string>) => {
+  const paths = new Map<string, string>();
+  const destinations = new Map<string, string>();
+  for (const packageName of packageNames) {
+    const path = repositoryPathForApp(config, packageName);
+    const otherApp = destinations.get(path);
+    if (otherApp !== undefined) {
+      throw new Error(`Duplicate image destination ${path} for ${otherApp} and ${packageName}.`);
+    }
+    paths.set(packageName, path);
+    destinations.set(path, packageName);
+  }
+  return paths;
 };
 
 const readImageApps = (
   inputs: unknown[],
-  expected: ReturnType<typeof readVersionedApps>,
-  { host, path }: ReturnType<typeof readRegistryNamespace>,
+  expected: ReturnType<typeof readVersionedApps>['apps'],
+  registryNamespace: string,
+  repositoryPaths: ReadonlyMap<string, string>,
   candidateSha: string
 ) => {
   const expectedByName = new Map(expected.map((app) => [app.packageName, app]));
@@ -85,13 +104,19 @@ const readImageApps = (
     if (input.directory !== directory) throw new Error(`Expected app directory ${directory} for ${packageName}.`);
     if (input.version !== version) throw new Error(`Expected candidate version ${version} for ${packageName}.`);
 
-    const repository = `${host}/${path}/${imageRepositoryPathForPackage(packageName)}`;
+    const repositoryPath = repositoryPaths.get(packageName) ?? imageRepositoryPathForPackage(packageName);
+    const repository = `${registryNamespace}/${repositoryPath}`;
     if (!isImageRepository(repository)) {
       throw new Error(`Package ${packageName} cannot be represented as image repository ${repository}.`);
     }
     if (destinations.has(repository)) throw new Error(`Duplicate image destination ${repository}:${candidateTag}.`);
     destinations.add(repository);
-    return { ...app, repository, candidateTag };
+    return {
+      ...app,
+      repository,
+      ...(repositoryPath !== imageRepositoryPathForPackage(packageName) && { repositoryPath }),
+      candidateTag
+    };
   });
   if (
     apps.length === 0 ||
@@ -161,7 +186,13 @@ export const readImageHandoff = (json: string, options: Options) => {
     ) {
       throw new Error('A no-release preparation result must have no proposed versions or release metadata.');
     }
-    return { status: 'no-release' as const, sourceSha, ...selection };
+    const stableRef = selection.hotfix ? readStableBranchRef(git, sourceSha) : defaultStableBranchRef;
+    return {
+      status: 'no-release' as const,
+      sourceSha,
+      ...selection,
+      ...(stableRef !== defaultStableBranchRef && { stableRef })
+    };
   }
 
   const { candidateSha, preparationDir } = input;
@@ -200,8 +231,10 @@ export const readImageHandoff = (json: string, options: Options) => {
     .some((entry) => /^[a-zS] /.test(entry));
   if (hasHiddenPaths) checkCandidateWorktree(preparationDir, env, candidateSha, new Map());
 
-  const expectedApps = readVersionedApps(git, sourceSha, candidateSha, selection.hotfix === undefined);
-  const apps = readImageApps(input.apps, expectedApps, readRegistryNamespace(registryNamespace), candidateSha);
+  const expected = readVersionedApps(git, sourceSha, candidateSha, selection.hotfix === undefined);
+  const namespace = readRegistryNamespace(registryNamespace);
+  const repositoryPaths = readRepositoryPaths(readReleaseConfig(git, sourceSha), expected.packageNames);
+  const apps = readImageApps(input.apps, expected.apps, namespace, repositoryPaths, candidateSha);
   const { releaseCommitSubject, releaseCommitMessage } = formatReleaseCommit(
     apps.map(({ packageName, version }) => ({ packageName, proposedVersion: version }))
   );
@@ -224,6 +257,7 @@ export const readImageHandoff = (json: string, options: Options) => {
     releaseCommitMessage,
     gitTags,
     ...selection,
+    ...(apps.some(({ repositoryPath }) => repositoryPath !== undefined) && { registryNamespace: namespace }),
     apps
   };
 };

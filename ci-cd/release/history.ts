@@ -2,6 +2,10 @@ import { execFileSync } from 'node:child_process';
 
 import { findReleases } from './evidence.ts';
 import { type AppManifests, type Git, createManifestReader } from './manifests.ts';
+import { releaseConfigPath } from './releaseConfig.ts';
+import { requireSha } from './releaseValidation.ts';
+
+export { requireSha } from './releaseValidation.ts';
 
 export type HistoryCommit = {
   sha: string;
@@ -31,7 +35,6 @@ export type ReleaseHistory = {
   apps: Record<string, AppHistory>;
 };
 
-const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const gitIn =
   (cwd: string, environment = process.env): Git =>
   (...args: string[]) => {
@@ -51,10 +54,6 @@ export const gitIn =
       });
     }
   };
-
-export const requireSha = (name: string, sha: string) => {
-  if (!fullSha.test(sha)) throw new Error(`Provide a full commit SHA for ${name}. Received ${JSON.stringify(sha)}.`);
-};
 
 export const requireFullHistory = (git: Git) => {
   if (git('rev-parse', '--is-shallow-repository').trim() === 'true') {
@@ -110,7 +109,7 @@ const addOnboardingBaselines = (
   if (introducedLater.size === 0) return;
 
   const sourceSha = history[history.length - 1].sha;
-  const changedManifests = new Set(
+  const changedAppSelection = new Set(
     git(
       'log',
       '--first-parent',
@@ -120,8 +119,8 @@ const addOnboardingBaselines = (
       '--format=%H',
       `${onboardingSha}..${sourceSha}`,
       '--',
-      ':(top,glob)apps/*/package.json',
-      ':(top,glob,exclude)apps/*-e2e/package.json'
+      ':(top,glob)**/package.json',
+      releaseConfigPath
     )
       .trim()
       .split('\n')
@@ -129,7 +128,7 @@ const addOnboardingBaselines = (
 
   for (let index = onboardingIndex + 1; index < history.length; index += 1) {
     const { sha } = history[index];
-    if (!changedManifests.has(sha)) continue;
+    if (!changedAppSelection.has(sha)) continue;
     for (const [name, { manifest }] of manifestsAt(sha)) {
       // Include the introduction itself while using the version from its manifest.
       if (introducedLater.delete(name)) baselines.set(name, { index: index - 1, currentVersion: manifest.version });

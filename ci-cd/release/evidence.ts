@@ -7,10 +7,11 @@ import {
   appChangelogPath,
   checkManifestVersionChange,
   createManifestReader,
-  packageNamePattern,
-  readManifest,
-  versionPattern
+  readManifest
 } from './manifests.ts';
+import { formatReleaseTag, packageNamePattern, versionPattern } from './releaseValidation.ts';
+
+export { formatReleaseTag } from './releaseValidation.ts';
 
 const releaseEntry = new RegExp(`^(${packageNamePattern}):v(${versionPattern})$`);
 const releaseTag = new RegExp(`^(.+)-v?(${versionPattern})$`);
@@ -25,8 +26,6 @@ export const formatReleaseCommit = (apps: readonly { packageName: string; propos
   const body = apps.map(({ packageName, proposedVersion }) => `${packageName}:v${proposedVersion}`).join('\n');
   return { releaseCommitSubject, releaseCommitMessage: `${releaseCommitSubject}\n\n${body}` };
 };
-
-export const formatReleaseTag = (packageName: string, version: string) => `${packageName}-${version}`;
 
 const inlineReleaseEntries = (subject: string) =>
   subject.startsWith(releaseTitle) ? subject.slice(releaseTitle.length).split(', ') : [];

@@ -13,6 +13,7 @@ import { type HistoryCommit, firstParentHistory, gitIn, requireFullHistory, requ
 import { calculateHotfixVersion, hotfixTargetVersion, parseHotfixVersion } from './hotfixVersions.ts';
 import { mapHistoricalHotfixImpact, mapReleaseImpact } from './impact.ts';
 import { type Git, createManifestReader, packageNamePattern, versionPattern } from './manifests.ts';
+import { readStableBranchRef } from './stableBranch.ts';
 import type { AppVersionPlan } from './versions.ts';
 
 type HotfixSelection = { baseTag: string; branchRef: string; sourceSha: string };
@@ -283,7 +284,10 @@ export const inspectHotfixPlan = ({
       `Provide a full branch ref under refs/heads/ for the hotfix. Received ${JSON.stringify(branchRef)}.`
     );
   }
-  if (branchRef === 'refs/heads/main') throw new Error('Hotfix planning requires a separate branch from main.');
+  const stableRef = readStableBranchRef(git, sourceSha);
+  if (branchRef === stableRef) {
+    throw new Error(`Hotfix planning requires a separate branch from ${stableRef.slice('refs/heads/'.length)}.`);
+  }
 
   const tip = readHotfixBranchTip(git, branchRef);
   if (candidateSha === undefined && tip !== sourceSha) {

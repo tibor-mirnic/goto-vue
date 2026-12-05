@@ -1,22 +1,36 @@
 import { readFileSync } from 'node:fs';
 
-import { formatReleaseTag } from '../release/evidence.ts';
-import { requireSha } from '../release/history.ts';
 import { hotfixTargetVersion, parseHotfixVersion } from '../release/hotfixVersions.ts';
 import { imageRepositoryPathForPackage, isImageDigest, isImageRepository } from '../release/imageReference.ts';
-import { packageNamePattern, versionPattern } from '../release/manifests.ts';
 import type { publishReleaseWithAliases } from '../release/publication.ts';
+import {
+  defaultStableBranchRef,
+  formatReleaseTag,
+  isReleasePackageName,
+  isRepositoryRelativePath,
+  requireSha,
+  versionPattern
+} from '../release/releaseValidation.ts';
 
 type Publication = Awaited<ReturnType<typeof publishReleaseWithAliases>>;
 type PublishedImage = Extract<Publication, { status: 'completed' }>['images'][number];
 type Hotfix = NonNullable<Publication['hotfix']>;
 
-const packageNameExpression = new RegExp(`^${packageNamePattern}$`);
 const stableVersion = new RegExp(`^${versionPattern}$`);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
-const isPackageName = (value: unknown): value is string =>
-  typeof value === 'string' && packageNameExpression.test(value);
+const isPackageName = (value: unknown): value is string => typeof value === 'string' && isReleasePackageName(value);
+
+const isBranchRef = (ref: unknown): ref is string =>
+  typeof ref === 'string' &&
+  ref.startsWith('refs/heads/') &&
+  !ref.includes('..') &&
+  !ref.includes('@{') &&
+  !ref.endsWith('.') &&
+  !Array.from(ref).some(
+    (character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127 || '~^:?*[\\'.includes(character)
+  ) &&
+  ref.split('/').every((component) => component && !component.startsWith('.') && !component.endsWith('.lock'));
 
 const readSha = (name: string, value: unknown) => {
   if (typeof value !== 'string') throw new Error(`Provide a full commit SHA for ${name}.`);
@@ -24,7 +38,7 @@ const readSha = (name: string, value: unknown) => {
   return value;
 };
 
-const readHotfix = (input: unknown, sourceSha: string): Hotfix => {
+const readHotfix = (input: unknown, sourceSha: string, stableRef: string): Hotfix => {
   if (!isRecord(input)) throw new Error('Expected a published hotfix record.');
   const { packageName, baseTag, baseVersion, branchRef, targetVersion, status, version, gitTag, candidateSha } = input;
   if (
@@ -32,10 +46,8 @@ const readHotfix = (input: unknown, sourceSha: string): Hotfix => {
     typeof baseVersion !== 'string' ||
     (baseTag !== formatReleaseTag(packageName, baseVersion) &&
       baseTag !== formatReleaseTag(packageName, `v${baseVersion}`)) ||
-    typeof branchRef !== 'string' ||
-    !branchRef.startsWith('refs/heads/') ||
-    branchRef === 'refs/heads/' ||
-    branchRef === 'refs/heads/main' ||
+    !isBranchRef(branchRef) ||
+    branchRef === stableRef ||
     input.sourceSha !== sourceSha ||
     targetVersion !== hotfixTargetVersion(baseVersion)
   ) {
@@ -67,18 +79,29 @@ const readHotfix = (input: unknown, sourceSha: string): Hotfix => {
 
 const readImage = (
   input: unknown,
-  candidateSha: string
+  candidateSha: string,
+  protectedNamespace: string | undefined
 ): PublishedImage & { imageReference: string; registryNamespace: string } => {
   if (!isRecord(input)) throw new Error('Expected a published image entry.');
-  const { packageName, directory, repository, digest, gitTag, versionAlias, candidateTag, version } = input;
-  if (!isPackageName(packageName) || typeof directory !== 'string' || !/^apps\/[^/]+$/.test(directory)) {
+  const { packageName, directory, repository, repositoryPath, digest, gitTag, versionAlias, candidateTag, version } =
+    input;
+  if (!isPackageName(packageName) || typeof directory !== 'string' || !isRepositoryRelativePath(directory)) {
     throw new Error('Every published image must identify its app and directory.');
   }
-  const packagePath = `/${imageRepositoryPathForPackage(packageName)}`;
-  if (typeof repository !== 'string' || !isImageRepository(repository) || !repository.endsWith(packagePath)) {
+  if (repositoryPath !== undefined && protectedNamespace === undefined) {
+    throw new Error(`A custom repository path for ${packageName} requires a protected registry namespace.`);
+  }
+  if (repositoryPath !== undefined && typeof repositoryPath !== 'string') {
+    throw new Error(`Expected a valid image repository path for ${packageName}.`);
+  }
+  const suffix = `/${repositoryPath ?? imageRepositoryPathForPackage(packageName)}`;
+  if (typeof repository !== 'string' || !isImageRepository(repository) || !repository.endsWith(suffix)) {
     throw new Error(`Expected the image repository for ${packageName}.`);
   }
-  const registryNamespace = repository.slice(0, -packagePath.length);
+  const registryNamespace = repository.slice(0, -suffix.length);
+  if (protectedNamespace !== undefined && registryNamespace !== protectedNamespace) {
+    throw new Error(`Expected the image repository for ${packageName} in the protected registry namespace.`);
+  }
   if (!isImageRepository(registryNamespace)) {
     throw new Error(`Expected a registry namespace in the image repository for ${packageName}.`);
   }
@@ -101,6 +124,7 @@ const readImage = (
     directory,
     version,
     repository,
+    ...(repositoryPath !== undefined && { repositoryPath }),
     candidateTag,
     digest,
     gitTag,
@@ -125,12 +149,30 @@ export const readPublishedRelease = (path: string) => {
 
   const { status } = input;
   const sourceSha = readSha('publication source', input.sourceSha);
-  const hotfix = 'hotfix' in input ? readHotfix(input.hotfix, sourceSha) : undefined;
+  const { stableRef, registryNamespace: protectedNamespace } = input;
+  if (stableRef !== undefined && !isBranchRef(stableRef)) {
+    throw new Error('The publication must identify a valid stable branch ref.');
+  }
+  if (
+    protectedNamespace !== undefined &&
+    (typeof protectedNamespace !== 'string' || !isImageRepository(protectedNamespace))
+  ) {
+    throw new Error('The publication must identify a valid registry namespace.');
+  }
+  const hotfix =
+    'hotfix' in input ? readHotfix(input.hotfix, sourceSha, stableRef ?? defaultStableBranchRef) : undefined;
+  const selection = { ...(stableRef !== undefined && { stableRef }), ...(hotfix && { hotfix }) };
   if (status === 'no-release') {
-    if ('images' in input || 'apps' in input || 'candidateSha' in input || (hotfix && hotfix.status !== status)) {
+    if (
+      'images' in input ||
+      'apps' in input ||
+      'candidateSha' in input ||
+      protectedNamespace !== undefined ||
+      (hotfix && hotfix.status !== status)
+    ) {
       throw new Error('A no-release publication must have no candidate or published images.');
     }
-    return { status: 'no-release' as const, sourceSha, ...(hotfix && { hotfix }) };
+    return { status: 'no-release' as const, sourceSha, ...selection };
   }
 
   const candidateSha = readSha('publication candidate', input.candidateSha);
@@ -139,15 +181,19 @@ export const readPublishedRelease = (path: string) => {
     throw new Error('Expected at least one published image.');
   const apps = new Set<string>();
   const directories = new Set<string>();
+  const repositories = new Set<string>();
   let registryNamespace: string | undefined;
   const images = input.images.map((entry: unknown) => {
-    const { registryNamespace: namespace, ...image } = readImage(entry, candidateSha);
+    const { registryNamespace: namespace, ...image } = readImage(entry, candidateSha, protectedNamespace);
     if (apps.has(image.packageName)) throw new Error(`Duplicate app ${image.packageName} in the publication.`);
     if (directories.has(image.directory)) {
       throw new Error(`Duplicate deployment directory ${JSON.stringify(image.directory)} in the publication.`);
     }
+    if (repositories.has(image.repository))
+      throw new Error(`Duplicate image repository ${image.repository} in the publication.`);
     apps.add(image.packageName);
     directories.add(image.directory);
+    repositories.add(image.repository);
     registryNamespace ??= namespace;
     if (registryNamespace !== namespace) throw new Error('Published images must share one registry namespace.');
     return image;
@@ -167,5 +213,12 @@ export const readPublishedRelease = (path: string) => {
   } else if (images.some(({ version }) => !stableVersion.test(version))) {
     throw new Error('A published hotfix version requires its hotfix record.');
   }
-  return { status: 'completed' as const, sourceSha, candidateSha, ...(hotfix && { hotfix }), images };
+  return {
+    status: 'completed' as const,
+    sourceSha,
+    candidateSha,
+    ...selection,
+    ...(protectedNamespace !== undefined && { registryNamespace: protectedNamespace }),
+    images
+  };
 };

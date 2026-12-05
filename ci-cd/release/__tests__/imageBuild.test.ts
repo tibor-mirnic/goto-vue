@@ -50,8 +50,14 @@ const write = (path: string, content: string | Buffer) => {
 const prepare = ({
   missingDockerfile = false,
   escapingDockerfile = false,
+  escapePath = 'apps/service/Dockerfile',
   files = {}
-}: { missingDockerfile?: boolean; escapingDockerfile?: boolean; files?: Record<string, string | Buffer> } = {}) => {
+}: {
+  missingDockerfile?: boolean;
+  escapingDockerfile?: boolean;
+  escapePath?: string;
+  files?: Record<string, string | Buffer>;
+} = {}) => {
   write(join(cwd, '.gitignore'), 'dist/\n');
   write(join(cwd, 'packages/shared/source.txt'), 'shared source\n');
   const script = join(cwd, 'packages/shared/build.sh');
@@ -66,7 +72,7 @@ const prepare = ({
   write(join(cwd, 'apps/frontend/Dockerfile'), 'FROM scratch\n# web\n');
   if (escapingDockerfile) {
     write(join(fixture, 'host-Dockerfile'), 'FROM scratch\n# host\n');
-    symlinkSync(join(fixture, 'host-Dockerfile'), join(cwd, 'apps/service/Dockerfile'));
+    symlinkSync(join(fixture, 'host-Dockerfile'), join(cwd, escapePath));
   }
   git('add', '.');
   const fixturePaths = Object.keys(files);
@@ -250,6 +256,17 @@ test.each([{ missingDockerfile: true }, { missingDockerfile: true, escapingDocke
     expect(existsSync(buildLog)).toBe(false);
   }
 );
+
+test('rejects a configured Dockerfile that links outside the archived candidate even if the default exists', async () => {
+  const handoff = prepare({
+    escapingDockerfile: true,
+    escapePath: 'apps/service/Containerfile',
+    files: { 'ci-cd/release.yaml': 'schemaVersion: 1\nimages:\n  dockerfile: "{appDir}/Containerfile"\n' }
+  });
+
+  await expect(build(handoff)).rejects.toThrow(/apps\/service\/Containerfile.*inside the archived candidate/i);
+  expect(existsSync(buildLog)).toBe(false);
+});
 
 test('rejects a temporary directory inside the candidate before writing the archive', async () => {
   const handoff = prepare();

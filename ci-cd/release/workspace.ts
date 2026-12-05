@@ -1,12 +1,13 @@
 import { posix } from 'node:path';
 import { load } from 'js-yaml';
 
+import { type GitFile, isRegularGitFile, readGitTree } from './gitTree.ts';
 import type { Git } from './manifests.ts';
+import { type ReleaseConfig, createReleaseConfigReader, isReleaseAppDirectory } from './releaseConfig.ts';
 
 const productionFields = ['dependencies', 'optionalDependencies', 'peerDependencies'] as const;
 export const taskDependencyFields = ['dependencies', 'devDependencies', 'peerDependencies'] as const;
 type DependencyField = (typeof productionFields)[number] | (typeof taskDependencyFields)[number];
-const appDirectory = /^apps\/[^/]+$/;
 const e2eDirectory = /^apps\/[^/]+-e2e(?:\/|$)/;
 
 type Manifest = {
@@ -16,12 +17,11 @@ type Manifest = {
 
 export type WorkspacePackage = { directory: string; manifest: Manifest };
 
-type GitFile = { mode: string; object: string };
-
 export type Workspace = {
   packages: ReadonlyMap<string, WorkspacePackage>;
   directories: ReadonlyMap<string, WorkspacePackage>;
   apps: readonly string[];
+  releaseConfig: ReleaseConfig;
   readFile: (path: string) => string | undefined;
 };
 
@@ -51,17 +51,6 @@ const matchesWorkspace = (directory: string, patterns: readonly string[]) => {
   );
 };
 
-const readTree = (git: Git, sha: string) => {
-  const files = new Map<string, GitFile>();
-  for (const entry of git('ls-tree', '--full-tree', '-rz', sha).split('\0')) {
-    if (!entry) continue;
-    const separator = entry.indexOf('\t');
-    const [mode, , object] = entry.slice(0, separator).split(' ');
-    files.set(entry.slice(separator + 1), { mode, object });
-  }
-  return files;
-};
-
 const parseManifest = (content: string, location: string): Manifest => {
   try {
     const manifest = JSON.parse(content) as Manifest;
@@ -85,17 +74,19 @@ const parseManifest = (content: string, location: string): Manifest => {
 };
 
 export const createWorkspaceReader = (git: Git) => {
+  const readConfig = createReleaseConfigReader(git);
   const yamlCache = new Map<string, readonly string[]>();
   const manifestCache = new Map<string, Manifest>();
   const blobCache = new Map<string, string>();
   const readBlob = (file: GitFile, location: string) => {
-    if (file.mode !== '100644' && file.mode !== '100755') throw new Error(`Expected a regular file at ${location}.`);
+    if (!isRegularGitFile(file)) throw new Error(`Expected a regular file at ${location}.`);
     const content = blobCache.get(file.object) ?? git('cat-file', 'blob', file.object);
     blobCache.set(file.object, content);
     return content;
   };
   return (sha?: string): Workspace => {
-    const files = sha === undefined ? new Map<string, GitFile>() : readTree(git, sha);
+    const files = sha === undefined ? new Map<string, GitFile>() : readGitTree(git, sha);
+    const releaseConfig = readConfig(sha, files);
     const readFile = (path: string) => {
       const file = files.get(path);
       return file === undefined ? undefined : readBlob(file, `${sha}:${path}`);
@@ -114,8 +105,8 @@ export const createWorkspaceReader = (git: Git) => {
     for (const [path, file] of files) {
       if (!path.endsWith('/package.json')) continue;
       const directory = posix.dirname(path);
-      const isApp = appDirectory.test(directory) && !isE2ePath(directory);
-      if (isE2ePath(directory) || (!isApp && !matchesWorkspace(directory, patterns))) continue;
+      const isApp = isReleaseAppDirectory(releaseConfig, directory);
+      if (!isApp && (isE2ePath(directory) || !matchesWorkspace(directory, patterns))) continue;
       const location = `${sha}:${path}`;
       const manifest = manifestCache.get(file.object) ?? parseManifest(readBlob(file, location), location);
       manifestCache.set(file.object, manifest);
@@ -130,7 +121,7 @@ export const createWorkspaceReader = (git: Git) => {
       directories.set(directory, workspacePackage);
       if (isApp) apps.push(manifest.name);
     }
-    return { packages, directories, apps: apps.sort(), readFile };
+    return { packages, directories, apps: apps.sort(), releaseConfig, readFile };
   };
 };
 

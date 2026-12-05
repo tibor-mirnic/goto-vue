@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
+import { readPublishedRelease } from '../../deploy/publishedRelease.ts';
 import { readReleaseHistory } from '../history.ts';
 import { inspectTrustedHotfix, readHotfixContext } from '../hotfixContext.ts';
 import { createCandidateImageManifest } from '../imageStage.ts';
@@ -32,6 +33,8 @@ const apps = [
   { packageName: '@demo/api', directory: 'apps/service', version: '0.0.1' },
   { packageName: '@demo/web', directory: 'apps/frontend', version: '0.0.1' }
 ];
+const admin = { packageName: '@demo/admin', directory: 'services/admin', version: '0.0.1' };
+const adminRepositoryPath = 'products/control-panel';
 let fixture: string;
 let cwd: string;
 let remote: string;
@@ -125,9 +128,9 @@ const expectedImages = (candidateSha: string, selected: typeof apps) =>
     digest: digestOf(app.packageName, app.version)
   }));
 
-const initializeWorkspace = () => {
+const initializeWorkspace = (customLayout = false) => {
   write(join(cwd, 'package.json'), JSON.stringify({ name: 'sample-workspace', private: true }));
-  write(join(cwd, 'pnpm-workspace.yaml'), 'packages: [apps/*]\n');
+  write(join(cwd, 'pnpm-workspace.yaml'), customLayout ? 'packages: [services/*]\n' : 'packages: [apps/*]\n');
   write(join(cwd, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
   write(join(cwd, '.gitignore'), 'node_modules/\ndist/\n');
   write(join(cwd, '.changeset/README.md'), 'Release notes live here.\n');
@@ -140,9 +143,25 @@ const initializeWorkspace = () => {
       commit: false
     })
   );
-  for (const { packageName, directory } of apps) {
+  for (const { packageName, directory } of customLayout ? [admin] : apps) {
     write(join(cwd, directory, 'package.json'), JSON.stringify({ name: packageName, version: '0.0.0', private: true }));
-    write(join(cwd, directory, 'Dockerfile'), 'FROM scratch\n');
+    write(join(cwd, directory, customLayout ? 'Containerfile' : 'Dockerfile'), 'FROM scratch\n');
+  }
+  if (customLayout) {
+    write(
+      join(cwd, 'ci-cd/release.yaml'),
+      [
+        'schemaVersion: 1',
+        'apps:',
+        '  include: [services/*]',
+        'images:',
+        '  dockerfile: "{appDir}/Containerfile"',
+        '  repositories:',
+        `    "${admin.packageName}": ${adminRepositoryPath}`,
+        ''
+      ].join('\n')
+    );
+    write(join(cwd, admin.directory, 'Containerfile.dockerignore'), 'scratch\n');
   }
   const onboardingSha = commit('build: configure the fixture workspace');
   for (const dependency of ['@changesets/cli', 'vite-plus']) {
@@ -153,8 +172,8 @@ const initializeWorkspace = () => {
   return onboardingSha;
 };
 
-const prepare = (selected = apps) => {
-  const onboardingSha = initializeWorkspace();
+const prepare = (selected = apps, customLayout = false) => {
+  const onboardingSha = initializeWorkspace(customLayout);
   for (const { directory } of selected) write(join(cwd, directory, 'src/index.ts'), 'export const count = 1;\n');
   if (!selected.length) write(join(cwd, 'README.md'), 'A fixture workspace.\n');
   const sourceSha = commit(selected.length ? 'fix: count pending jobs' : 'docs: describe the workspace');
@@ -213,12 +232,18 @@ if (basename(process.argv[1]) === 'docker') {
   if (mode === 'hotfix') assert.match(manifest.version, /^0[.]0[.]2-hotfix[.][12]$/);
   else assert.equal(manifest.version, '0.0.1');
   assert.equal(existsSync(join(args.at(-1), 'dist')), false);
-  assert.equal(arg('--output'), 'type=image,name=registry.example/team/' + manifest.name.slice(1)
+  const repositoryPath = mode === 'custom' ? '${adminRepositoryPath}' : manifest.name.slice(1);
+  if (mode === 'custom') {
+    assert.equal(arg('--file'), join(args.at(-1), '${admin.directory}/Containerfile'));
+    assert.equal(readFileSync(arg('--file') + '.dockerignore', 'utf8'), 'scratch\\n');
+    assert.equal(existsSync(join(args.at(-1), '.git')), false);
+  }
+  assert.equal(arg('--output'), 'type=image,name=registry.example/team/' + repositoryPath
     + ',push=true,push-by-digest=true,store=false');
   const body = JSON.stringify({ name: manifest.name, version: manifest.version });
   const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
   writeFileSync(state(digest), body);
-  writeFileSync(state(shortName + '-repository'), '');
+  writeFileSync(state(repositoryPath.split('/').at(-1) + '-repository'), '');
   writeFileSync(arg('--metadata-file'), JSON.stringify({
     'containerimage.digest': digest,
     'containerimage.descriptor': { digest, mediaType: 'application/vnd.oci.image.manifest.v1+json', size: body.length }
@@ -258,7 +283,8 @@ if (!verbose && /^0[.]0[.]2-hotfix[.]1$/.test(candidate) && existsSync(reassignm
 if (existsSync(tagState(name, candidate))) {
   process.stdout.write(readFileSync(tagState(name, candidate)));
 } else {
-  const endpoint = 'https://registry.example/v2/team/demo/' + name + '/manifests/' + candidate;
+  const repositoryPath = reference.slice('registry.example/'.length, reference.lastIndexOf(':'));
+  const endpoint = 'https://registry.example/v2/' + repositoryPath + '/manifests/' + candidate;
   if (verbose) console.error('2026/12/05 01:02:03 <-- 404 ' + endpoint + ' (1ms)');
   const code = existsSync(state(name + '-repository')) ? 'MANIFEST_UNKNOWN' : 'NAME_UNKNOWN';
   console.error('Error: fetching manifest ' + reference + ': GET ' + endpoint + ': ' + code + ': missing tag');
@@ -348,6 +374,74 @@ const expectedPublishedImages = (candidateSha: string, selected: typeof apps) =>
     gitTag: `${image.packageName}-${image.version}`,
     versionAlias: `${image.repository}:${image.version}`
   }));
+
+test('builds, resumes, publishes and reads a configured app layout and repository path', () => {
+  const { sourceSha, candidateSha } = prepare([admin], true);
+  const handoff = JSON.parse(readFileSync(preparation, 'utf8'));
+  write(
+    preparation,
+    JSON.stringify({
+      ...handoff,
+      apps: handoff.apps.map((app: typeof admin) => ({
+        ...app,
+        dockerfile: '/tmp/unsafe',
+        repository: 'elsewhere.example/untrusted/repository',
+        repositoryPath: 'untrusted/repository'
+      }))
+    })
+  );
+  const [expected] = expectedPublishedImages(candidateSha, [admin]);
+  const { gitTag, versionAlias: _legacyAlias, ...staged } = expected;
+  const repository = `${namespace}/${adminRepositoryPath}`;
+  const image = { ...staged, repository, repositoryPath: adminRepositoryPath };
+  const manifest = saveImageManifest(imageArgs(sourceSha), 'custom');
+  expect(JSON.parse(readFileSync(manifest, 'utf8'))).toEqual({
+    status: 'release',
+    sourceSha,
+    candidateSha,
+    images: [image]
+  });
+  saveImageManifest(imageArgs(sourceSha), 'custom');
+  expect(trace().filter((event) => event.startsWith('build '))).toEqual(['build admin']);
+  expect(readdirSync(receipts)).toHaveLength(1);
+
+  const forgedManifest = join(fixture, 'forged-images.json');
+  write(
+    forgedManifest,
+    JSON.stringify({
+      status: 'release',
+      sourceSha,
+      candidateSha,
+      images: [{ ...image, repository: `${namespace}/untrusted/admin`, repositoryPath: 'untrusted/admin' }]
+    })
+  );
+  const before = trace();
+  expectFailedCli(publishArgs(sourceSha, forgedManifest), /must match its candidate image identity/i, 'custom');
+  expect(trace()).toEqual(before);
+
+  const published = run(publishArgs(sourceSha, manifest), 'custom');
+  expect(published.status, published.stderr).toBe(0);
+  const publicationPath = join(fixture, 'published.json');
+  write(publicationPath, published.stdout);
+  const expectedPublication = {
+    status: 'completed',
+    sourceSha,
+    candidateSha,
+    registryNamespace: namespace,
+    images: [{ ...image, gitTag, versionAlias: `${repository}:${admin.version}` }]
+  };
+  expect(JSON.parse(published.stdout)).toEqual(expectedPublication);
+  expect(readPublishedRelease(publicationPath)).toMatchObject({
+    ...expectedPublication,
+    images: [{ ...expectedPublication.images[0], imageReference: `${repository}@${image.digest}` }]
+  });
+  expect(git(`--git-dir=${remote}`, 'cat-file', '-p', `refs/tags/${gitTag}`)).toContain(
+    `Image: ${repository}@${image.digest}`
+  );
+  const resumed = run(publishArgs(sourceSha, manifest), 'custom');
+  expect(resumed.status, resumed.stderr).toBe(0);
+  expect(resumed.stdout).toBe(published.stdout);
+}, 20_000);
 
 test.each([1, 2])(
   'publishes one ordered CLI result for %i apps after confirming Git and aliases',

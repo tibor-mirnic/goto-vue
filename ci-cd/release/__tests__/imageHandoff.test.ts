@@ -249,6 +249,13 @@ test('rejects repeat destinations in the candidate app list', () => {
   expect(() => validate({ ...handoff, apps: [primary, primary, secondary] })).toThrow(/duplicate.*image/i);
 });
 
+test('rejects a custom image destination already assigned to an unchanged app', () => {
+  write('ci-cd/release.yaml', 'schemaVersion: 1\nimages:\n  repositories:\n    "@demo/web": demo/api\n');
+  const handoff = prepare([primary]);
+
+  expect(() => validate(handoff)).toThrow(/duplicate image destination.*demo\/api/i);
+});
+
 test('rejects an abbreviated candidate SHA and a different full candidate SHA', () => {
   const handoff = prepare();
   expect(() => validate({ ...handoff, candidateSha: handoff.candidateSha.slice(0, 12) })).toThrow(/full commit SHA/i);
@@ -351,4 +358,41 @@ test('accepts an actual no-release preparation result without a registry namespa
 
   expect(readImageHandoff(result, { cwd, sourceSha })).toEqual({ status: 'no-release', sourceSha });
   expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
+});
+
+test('preserves the source-configured stable branch for a no-release hotfix on main', () => {
+  const stableRef = 'refs/heads/delivery';
+  const branchRef = 'refs/heads/main';
+  const baseVersion = '1.4.2';
+  const baseTag = formatReleaseTag(primary.packageName, baseVersion);
+  write('.changeset/config.json', JSON.stringify({ baseBranch: 'delivery' }));
+  manifest(primary, '1.4.1');
+  commit('build: establish the source');
+  manifest(primary, baseVersion);
+  const sourceSha = commit(`chore: release ${primary.packageName}:v${baseVersion}`);
+  git('branch', 'delivery');
+  git('tag', '-a', baseTag, '-m', `Image: ${registryNamespace}/demo/web@sha256:${'a'.repeat(64)}`);
+  const baseTagSha = git('rev-parse', `refs/tags/${baseTag}`);
+  const activeBranches = [{ packageName: primary.packageName, targetVersion: '1.4.3', branchRef }];
+  const contextPath = join(fixture, 'hotfix-context.json');
+  writeFileSync(contextPath, JSON.stringify({ baseTag, baseTagSha, activeBranches }));
+  const hotfix = readHotfixContext(contextPath, sourceSha, branchRef);
+  const { plan } = inspectTrustedHotfix(cwd, hotfix);
+  expect(plan.status).toBe('no-release');
+  const preparation = JSON.stringify({
+    status: 'no-release',
+    sourceSha,
+    apps: [],
+    gitTags: [],
+    releaseCommitSubject: null,
+    releaseCommitMessage: null,
+    hotfix: plan
+  });
+
+  expect(readImageHandoff(preparation, { cwd, sourceSha, hotfix })).toEqual({
+    status: 'no-release',
+    sourceSha,
+    stableRef,
+    hotfix: plan
+  });
 });

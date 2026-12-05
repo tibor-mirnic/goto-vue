@@ -7,7 +7,8 @@ import { assembleReleasePlan } from '@changesets/assemble-release-plan';
 import { defaultConfig, validateConfig } from '@changesets/config';
 import { readChangesets } from '@changesets/read';
 
-import { getReleasePackages, readRegularSourceFile, withHistoricalChangesetWorkspace } from './changesetWorkspace.ts';
+import { getReleasePackages, withHistoricalChangesetWorkspace } from './changesetWorkspace.ts';
+import { readRegularSourceFile } from './gitTree.ts';
 import type { HotfixVersionPlan } from './hotfixPlan.ts';
 import { type AppManifests, type Git, createManifestReader } from './manifests.ts';
 import { runReleaseTool } from './releaseTools.ts';

@@ -9,6 +9,7 @@ import type { HotfixTagEvidence, HotfixVersionPlan } from './hotfixPlan.ts';
 import { parseHotfixVersion } from './hotfixVersions.ts';
 import type { Git } from './manifests.ts';
 import type { verifyPublicationInputs } from './publicationInputs.ts';
+import { defaultStableBranchRef, readStableBranchRef } from './stableBranch.ts';
 
 type VerifiedRelease = Extract<Awaited<ReturnType<typeof verifyPublicationInputs>>, { status: 'release' }>;
 export type PublicationRelease = Pick<VerifiedRelease, 'sourceSha' | 'candidateSha' | 'gitTags'> & {
@@ -25,7 +26,6 @@ type Status = 'fresh' | 'completed' | 'stale';
 type TransportGit = (action: string, ...args: string[]) => string;
 type Inspection = { status: Status; branchRef: string; branchSha: string };
 
-const mainRef = 'refs/heads/main';
 const localGitEnvironment = {
   GIT_DIR: undefined,
   GIT_COMMON_DIR: undefined,
@@ -141,7 +141,7 @@ const inspectPublication = (
   }
 ): Inspection => {
   const { sourceSha, candidateSha, hotfix, priorHotfixTags = [], publishedHotfixTagSha } = release;
-  const branchRef = hotfix?.branchRef ?? mainRef;
+  const branchRef = hotfix?.branchRef ?? readStableBranchRef(git, sourceSha);
   const tagRefs = release.gitTags.map((tag) => `refs/tags/${tag}`);
   const baseRefs = hotfix
     ? [hotfix.baseVersion, `v${hotfix.baseVersion}`].map(
@@ -314,5 +314,7 @@ export const openPublicationRemote = ({ cwd, remote = 'origin' }: Options) => {
 
 export const inspectRemoteRelease = (release: PublicationRelease, options: Options) => {
   const inspection = openPublicationRemote(options).inspect(release);
-  return release.hotfix ? inspection : { status: inspection.status, mainSha: inspection.branchSha };
+  return release.hotfix || inspection.branchRef !== defaultStableBranchRef
+    ? inspection
+    : { status: inspection.status, mainSha: inspection.branchSha };
 };

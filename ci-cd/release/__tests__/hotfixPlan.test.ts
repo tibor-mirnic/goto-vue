@@ -824,6 +824,26 @@ test('requires an exact full branch ref and reserves the stable branch', () => {
   expect(() => planFrom(baseSha)).toThrow(`Missing hotfix branch ${branchRef}`);
 });
 
+test('reserves the stable branch from the selected source and allows main as a maintenance branch', () => {
+  const baseSha = release();
+  annotate(canonicalTag, baseSha);
+  write('.changeset/config.json', JSON.stringify({ baseBranch: 'release/stable' }));
+  write('apps/frontend/index.ts', '// Fix empty search results\n');
+  const sourceSha = commit('fix: handle an empty search');
+  const mainRef = 'refs/heads/main';
+  const stableRef = 'refs/heads/release/stable';
+  git('update-ref', stableRef, sourceSha);
+  write('.changeset/config.json', JSON.stringify({ baseBranch: 'main' }));
+
+  expect(planFrom(sourceSha, canonicalTag, mainRef, [{ ...binding, branchRef: mainRef }])).toMatchObject({
+    status: 'release',
+    branchRef: mainRef
+  });
+  expect(() => planFrom(sourceSha, canonicalTag, stableRef, [{ ...binding, branchRef: stableRef }])).toThrow(
+    'requires a separate branch from release/stable'
+  );
+});
+
 test('rejects divergence including when the base is reachable only through a merge parent', () => {
   const baseSha = release();
   annotate(canonicalTag, baseSha);

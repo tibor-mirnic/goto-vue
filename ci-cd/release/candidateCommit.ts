@@ -10,6 +10,7 @@ import { gitIn } from './history.ts';
 import type { HotfixVersionPlan } from './hotfixPlan.ts';
 import type { Git } from './manifests.ts';
 import type { ReleasePlan } from './plan.ts';
+import { readReleaseConfig } from './releaseConfig.ts';
 
 export const readCheckoutRef = (git: Git) => {
   const ref = git('rev-parse', '--symbolic-full-name', '--verify', 'HEAD').trim();
@@ -126,13 +127,14 @@ export const commitCandidate = ({
   // Use the verified tree and explicit parent. Derive both timestamps from the planned source for retries.
   const timestamp = git('log', '-1', '--format=%ct', '--no-show-signature', '--no-notes', sourceSha, '--').trim();
   const date = `@${timestamp} +0000`;
+  const { name, email } = readReleaseConfig(git, sourceSha).git.identity;
   const commit = gitIn(preparationDir, {
     ...env,
-    GIT_AUTHOR_NAME: 'Goto Release',
-    GIT_AUTHOR_EMAIL: 'release@goto-vue.invalid',
+    GIT_AUTHOR_NAME: name,
+    GIT_AUTHOR_EMAIL: email,
     GIT_AUTHOR_DATE: date,
-    GIT_COMMITTER_NAME: 'Goto Release',
-    GIT_COMMITTER_EMAIL: 'release@goto-vue.invalid',
+    GIT_COMMITTER_NAME: name,
+    GIT_COMMITTER_EMAIL: email,
     GIT_COMMITTER_DATE: date
   });
   const candidateSha = commit(

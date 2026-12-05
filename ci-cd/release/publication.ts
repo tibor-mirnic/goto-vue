@@ -9,6 +9,8 @@ import { candidateTagRegistry, publishMissingImageTag, verifyImageTagDigest } fr
 import type { Git } from './manifests.ts';
 import { verifyPublicationInputs } from './publicationInputs.ts';
 import { type PublicationRelease, openPublicationRemote } from './publicationRemote.ts';
+import { readReleaseConfig } from './releaseConfig.ts';
+import { defaultStableBranchRef, readStableBranchRef } from './stableBranch.ts';
 
 type Options = Parameters<typeof openPublicationRemote>[0] & {
   activeBranches?: HotfixSelectionOptions['activeBranches'];
@@ -32,12 +34,20 @@ const checkHotfixOwner = (
   }
 };
 
-const checkHotfixBinding = ({ hotfix, sourceSha, candidateSha, gitTags }: Release, options: Options) => {
+const checkHotfixBinding = (
+  { hotfix, sourceSha, candidateSha, gitTags }: Release,
+  options: Options,
+  git: Git,
+  stableRef: string
+) => {
   if (!hotfix) return;
   const { branchRef } = hotfix;
-  if (!branchRef.startsWith('refs/heads/') || branchRef === 'refs/heads/main') {
-    throw new Error('Hotfix publication requires a separate branch from main under refs/heads/.');
+  if (!branchRef.startsWith('refs/heads/') || branchRef === stableRef) {
+    throw new Error(
+      `Hotfix publication requires a separate branch from ${stableRef.slice('refs/heads/'.length)} under refs/heads/.`
+    );
   }
+  git('check-ref-format', branchRef);
   checkHotfixOwner(hotfix, options.activeBranches);
   if (
     hotfix.status !== 'release' ||
@@ -52,7 +62,7 @@ const checkHotfixBinding = ({ hotfix, sourceSha, candidateSha, gitTags }: Releas
   }
 };
 
-const readCandidateTagger = (git: Git, sourceSha: string, candidateSha: string) => {
+const checkCandidateParent = (git: Git, sourceSha: string, candidateSha: string) => {
   requireSha('source', sourceSha);
   requireSha('candidate', candidateSha);
   if (git('cat-file', '-t', candidateSha).trim() !== 'commit')
@@ -67,9 +77,9 @@ const readCandidateTagger = (git: Git, sourceSha: string, candidateSha: string) 
   ) {
     throw new Error(`The publication candidate must have source ${sourceSha} as its sole parent.`);
   }
-  const committer = lines.find((line) => line.startsWith('committer '));
-  if (!committer) throw new Error(`Publication candidate ${candidateSha} requires a Git committer identity.`);
-  return committer.slice('committer '.length);
+  if (!lines.some((line) => line.startsWith('committer '))) {
+    throw new Error(`Publication candidate ${candidateSha} requires a Git committer identity.`);
+  }
 };
 
 type RefUpdate = { ref: string; oldSha: string; newSha: string };
@@ -108,7 +118,7 @@ const writeTagUpdates = (
     const ref = `refs/tags/${name}`;
     git('check-ref-format', ref);
     const annotation = hotfix ? formatHotfixTagAnnotation(images[index]) : formatReleaseTagAnnotation(images[index]);
-    // Derive a reproducible tag object directly from the verified candidate without writing a local tag ref.
+    // Write the verified annotation without creating a local tag ref.
     writeFileSync(file, `object ${candidateSha}\ntype commit\ntag ${name}\ntagger ${tagger}\n\n${annotation}\n`);
     return {
       ref,
@@ -123,18 +133,24 @@ const preparePublication = (release: Release, options: Options) => {
   if (gitTags.length === 0 || gitTags.length !== images.length || new Set(gitTags).size !== gitTags.length) {
     throw new Error('Publication requires one distinct planned tag for each verified image.');
   }
-  checkHotfixBinding(release, options);
   const transport = openPublicationRemote(options);
-  const tagger = readCandidateTagger(transport.git, sourceSha, candidateSha);
+  const { git } = transport;
+  checkCandidateParent(git, sourceSha, candidateSha);
+  const stableRef = readStableBranchRef(git, sourceSha);
+  checkHotfixBinding(release, options, git, stableRef);
   const existing = transport.inspect(release);
-  if (existing.status === 'completed') return { ...existing, status: 'completed' as const };
+  if (existing.status === 'completed') return { ...existing, status: 'completed' as const, stableRef };
   if (existing.status === 'stale') {
     throw new Error(
       `Remote ${existing.branchRef} moved from ${sourceSha} to ${existing.branchSha}. Replan the release.`
     );
   }
+  const { name, email } = readReleaseConfig(git, sourceSha).git.identity;
+  const timestamp = git('log', '-1', '--format=%ct', '--no-show-signature', '--no-notes', sourceSha, '--').trim();
+  const tagger = `${name} <${email}> ${timestamp} +0000`;
   return {
     status: 'fresh' as const,
+    stableRef,
     push: () => {
       if (release.hotfix) {
         if (!options.readCurrentHotfixOwners) {
@@ -215,7 +231,9 @@ const pushRelease = (
 
 export const publishRelease = (release: Release, options: Options) => {
   const publication = preparePublication(release, options);
-  return publication.status === 'fresh' ? publication.push() : publication;
+  if (publication.status === 'fresh') return publication.push();
+  const { status, branchSha, branchRef } = publication;
+  return { status, branchSha, branchRef };
 };
 
 type ReleaseWithAliasesOptions = Parameters<typeof verifyPublicationInputs>[2] &
@@ -312,6 +330,8 @@ export const publishReleaseWithAliases = async (
     status: 'completed' as const,
     sourceSha,
     candidateSha,
+    ...(publication.stableRef !== defaultStableBranchRef && { stableRef: publication.stableRef }),
+    ...(release.registryNamespace && { registryNamespace: release.registryNamespace }),
     ...(release.hotfix && { hotfix: release.hotfix }),
     images
   };

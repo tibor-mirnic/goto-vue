@@ -7,6 +7,8 @@ import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { imageRepositoryPathForPackage, isImageDigest } from '../../imageReference.ts';
 import { createManifestReader } from '../../manifests.ts';
 import type { ReleasePlan } from '../../plan.ts';
+import { dockerfileForApp, readReleaseConfig, releaseConfigPath, repositoryPathForApp } from '../../releaseConfig.ts';
+import { defaultStableBranchRef, readStableBranchRef } from '../../stableBranch.ts';
 import {
   type Candidate,
   type PublishedRelease,
@@ -20,7 +22,6 @@ import {
 } from './publicationHarness.ts';
 
 const onboardingSha = '6e29b1882db8ea40387f56526257fb165c8912d6';
-const mainRef = 'refs/heads/main';
 
 export const rehearseSmoke = async (
   registry: string,
@@ -29,7 +30,11 @@ export const rehearseSmoke = async (
   fixture: string,
   revision = 'HEAD'
 ) => {
-  const reviewedSha = git(root, 'rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`);
+  const gitReviewed = (...args: string[]) => git(root, ...args);
+  const reviewedSha = gitReviewed('rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`);
+  const stableRef = readStableBranchRef(gitReviewed, reviewedSha);
+  const stableBranch = stableRef.slice('refs/heads/'.length);
+  const config = readReleaseConfig(gitReviewed, reviewedSha);
   const remote = join(fixture, 'remote.git');
   const checkout = join(fixture, 'checkout');
   const receipts = join(evidence, 'receipts');
@@ -43,7 +48,7 @@ export const rehearseSmoke = async (
 
   mkdirSync(receipts);
   mkdirSync(scratch);
-  git(root, 'init', '--quiet', '--bare', '--template=', '--initial-branch=main', remote);
+  gitReviewed('init', '--quiet', '--bare', '--template=', `--initial-branch=${stableBranch}`, remote);
   const tags = git(root, 'for-each-ref', `--merged=${reviewedSha}`, '--format=%(refname)', 'refs/tags')
     .split('\n')
     .filter(Boolean);
@@ -55,11 +60,12 @@ export const rehearseSmoke = async (
     '--quiet',
     '--no-tags',
     root,
-    `${reviewedSha}:${mainRef}`,
+    `${reviewedSha}:${stableRef}`,
     ...tags.map((tag) => `${tag}:${tag}`)
   );
   git(root, 'clone', '--quiet', '--no-local', '--template=', remote, checkout);
   assert.equal(gitAt('rev-parse', 'HEAD'), reviewedSha);
+  assert.equal(gitAt('symbolic-ref', 'HEAD'), stableRef);
   assertLocalOrigin();
   assert.equal(existsSync(join(checkout, 'node_modules')), false);
   const baseTags = tags.map((ref) => {
@@ -101,6 +107,7 @@ export const rehearseSmoke = async (
     save('smoke-revisions.json', {
       reviewedSha,
       reviewedTree: gitAt('rev-parse', `${reviewedSha}^{tree}`),
+      stableRef,
       sourceSha,
       sourceTree: gitAt('rev-parse', `${sourceSha}^{tree}`),
       sourceChanges,
@@ -143,9 +150,12 @@ export const rehearseSmoke = async (
       return execFileSync('git', ['cat-file', 'blob', `${reviewedSha}:${file}`], { cwd: checkout, env });
     };
     const comment = Buffer.from('\n# Example release rehearsal source change\n');
-    for (const { directory } of missingApps) {
-      const file = `${directory}/Dockerfile.dockerignore`;
+    const ignoreFiles = new Set(
+      missingApps.map(({ directory }) => `${dockerfileForApp(config, directory)}.dockerignore`)
+    );
+    for (const file of ignoreFiles) {
       const location = join(checkout, file);
+      assert.equal(realpathSync(dirname(location)), dirname(location), `${file} must be within the smoke checkout.`);
       const existing = lstatSync(location, { throwIfNoEntry: false });
       assert(!existing || existing.isFile(), `${file} must be a regular file.`);
       const rules = readIgnoreRules(file) ?? readIgnoreRules('.dockerignore') ?? Buffer.alloc(0);
@@ -168,7 +178,7 @@ export const rehearseSmoke = async (
     sourceSha = gitAt('rev-parse', 'HEAD');
     assert.equal(gitAt('rev-parse', 'HEAD^'), reviewedSha);
     assertLocalOrigin();
-    gitAt('push', '--quiet', '--no-verify', 'origin', `HEAD:${mainRef}`);
+    gitAt('push', '--quiet', '--no-verify', 'origin', `HEAD:${stableRef}`);
     recordRevisions();
     plan = planAt('source-plan');
   }
@@ -179,7 +189,7 @@ export const rehearseSmoke = async (
     apps.map(({ packageName }) => packageName)
   );
 
-  const sourceArgs = ['--source-sha', sourceSha, '--source-ref', mainRef];
+  const sourceArgs = ['--source-sha', sourceSha, '--source-ref', stableRef];
   const prepare = pnpm('prepare', '--silent', 'run', 'ci-cd:release', ...sourceArgs, '--onboarding-sha', onboardingSha);
   const candidate: Candidate = JSON.parse(prepare);
   const { candidateSha } = candidate;
@@ -192,18 +202,25 @@ export const rehearseSmoke = async (
     apps.map((app, index) => ({ ...app, version: versions[index].proposedVersion }))
   );
   assert.equal(gitAt('rev-list', '--parents', '-1', 'HEAD'), `${candidateSha} ${sourceSha}`);
+  const policyPaths = [releaseConfigPath, '.changeset/config.json'].filter((path) =>
+    gitAt('--literal-pathspecs', 'ls-tree', reviewedSha, '--', path)
+  );
   const inputs = Object.fromEntries(
-    [
-      'package.json',
-      'pnpm-lock.yaml',
-      'ci-cd/release.ts',
-      'ci-cd/release',
-      ...apps.map(({ directory }) => `${directory}/Dockerfile`)
-    ].map((path) => {
-      const object = gitAt('rev-parse', `${reviewedSha}:${path}`);
-      assert.equal(gitAt('rev-parse', `${candidateSha}:${path}`), object, path);
-      return [path, object];
-    })
+    Array.from(
+      new Set([
+        'package.json',
+        'pnpm-lock.yaml',
+        'ci-cd/release.ts',
+        'ci-cd/release',
+        ...policyPaths,
+        ...apps.map(({ directory }) => dockerfileForApp(config, directory))
+      ]),
+      (path) => {
+        const object = gitAt('rev-parse', `${reviewedSha}:${path}`);
+        assert.equal(gitAt('rev-parse', `${candidateSha}:${path}`), object, path);
+        return [path, object];
+      }
+    )
   );
   recordRevisions(candidateSha, inputs);
 
@@ -221,7 +238,9 @@ export const rehearseSmoke = async (
     candidate.apps
   );
   for (const image of images.images) {
-    assert.equal(image.repository, `${namespace}/${imageRepositoryPathForPackage(image.packageName)}`);
+    const path = repositoryPathForApp(config, image.packageName);
+    assert.equal(image.repository, `${namespace}/${path}`);
+    assert.equal(image.repositoryPath, path === imageRepositoryPathForPackage(image.packageName) ? undefined : path);
     assert.equal(image.candidateTag, `candidate-${candidateSha}`);
     assert(isImageDigest(image.digest), `Invalid image digest for ${image.packageName}.`);
   }
@@ -241,13 +260,15 @@ export const rehearseSmoke = async (
     status: 'completed',
     sourceSha,
     candidateSha,
+    ...(stableRef !== defaultStableBranchRef && { stableRef }),
+    ...(images.images.some(({ repositoryPath }) => repositoryPath !== undefined) && { registryNamespace: namespace }),
     images: images.images.map((image, index) => ({
       ...image,
       gitTag: candidate.gitTags[index],
       versionAlias: `${image.repository}:${image.version}`
     }))
   });
-  save('smoke-git.json', checkPublishedGit(remote, candidateSha, mainRef, release, plan.releaseCommitMessage));
+  save('smoke-git.json', checkPublishedGit(remote, candidateSha, stableRef, release, plan.releaseCommitMessage));
   const digests = await Promise.all(
     release.images.map(async ({ repository, version, candidateTag, digest }) => {
       const selectors = [candidateTag, version, digest];

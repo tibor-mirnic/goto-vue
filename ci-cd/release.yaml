@@ -1,0 +1,20 @@
+schemaVersion: 1
+
+apps:
+  include:
+    - 'apps/*'
+  exclude:
+    - 'apps/*-e2e'
+
+images:
+  dockerfile: '{appDir}/Dockerfile'
+  repositories: {}
+
+git:
+  identity:
+    name: Goto Release
+    email: release@goto-vue.invalid
+
+impact:
+  sharedInputs: []
+  appInputs: []

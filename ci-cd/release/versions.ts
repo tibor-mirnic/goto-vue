@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { assembleReleasePlan } from '@changesets/assemble-release-plan';
-import load from '@commitlint/load';
+import conventional from '@commitlint/config-conventional';
+import { resolveFrom } from '@commitlint/load';
 import parse from '@commitlint/parse';
 
 import { hasReleaseCommitTitle } from './evidence.ts';
-import type { HistoryCommit, ReleaseHistory } from './history.ts';
+import { readRegularSourceFile } from './gitTree.ts';
+import { type HistoryCommit, type ReleaseHistory, gitIn } from './history.ts';
 import type { CommitImpact } from './impact.ts';
-import { versionPattern } from './manifests.ts';
+import { type Git, versionPattern } from './manifests.ts';
 
 type ReleaseBump = 'patch' | 'minor' | 'major';
 
@@ -31,21 +32,96 @@ export type ChangesetInput = Parameters<typeof assembleReleasePlan>[0][number];
 export type AppReleaseIntent = Omit<AppVersionPlan, 'proposedVersion'>;
 export type AppReleaseChanges = AppReleaseIntent & { changeset: ChangesetInput };
 
-type Options = { history: ReleaseHistory; impact: readonly CommitImpact[] };
+type Options = { cwd: string; history: ReleaseHistory; impact: readonly CommitImpact[] };
 
-const rootDir = fileURLToPath(new URL('../../', import.meta.url));
-const commitlintConfig = join(rootDir, '.commitlintrc.json');
+const commitlintConfig = '.commitlintrc.json';
+const conventionalPreset = '@commitlint/config-conventional';
+const angularPreset = '@commitlint/config-angular';
+type ParserOptions = NonNullable<Parameters<typeof parse>[2]>;
+type RuleCondition = 'always' | 'never';
 
-const loadBumpClassifier = async () => {
-  const { rules, parserPreset } = await load({}, { file: commitlintConfig });
-  const parserOptions = parserPreset?.parserOpts as Parameters<typeof parse>[2];
-  const supportedTypes = rules['type-enum']?.[2];
-  if (!parserOptions || !supportedTypes) {
+const installedConventionalParser = async () => {
+  const config = resolveFrom(conventionalPreset, fileURLToPath(import.meta.url));
+  const parserUrl = pathToFileURL(resolveFrom(conventional.parserPreset, config)).href;
+  const { default: preset }: { default: () => { parser: ParserOptions } } = await import(parserUrl);
+  return preset().parser;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const readClassificationRule = (
+  value: unknown,
+  location: string,
+  name: string
+): { condition: RuleCondition | undefined; argument: unknown } => {
+  if (!Array.isArray(value) || ![0, 1, 2].includes(value[0])) {
+    throw new Error(`Invalid ${name} rule in ${location}.`);
+  }
+  if (value[0] === 0) return { condition: undefined, argument: undefined };
+  const condition: unknown = value[1];
+  if (condition !== 'always' && condition !== 'never') {
+    throw new Error(`Invalid ${name} rule in ${location}.`);
+  }
+  const argument: unknown = value[2];
+  return { condition, argument };
+};
+
+const readCommitPolicy = (content: string | undefined, location: string) => {
+  let config: unknown = {};
+  try {
+    if (content !== undefined) config = JSON.parse(content);
+  } catch (cause) {
+    throw new Error(`Invalid JSON in ${location}.`, { cause });
+  }
+  if (!isRecord(config)) throw new Error(`Expected a commitlint config object at ${location}.`);
+  const { extends: extend, parserPreset, rules = {} } = config;
+  const presets: unknown[] = Array.isArray(extend) ? extend : extend === undefined ? [] : [extend];
+  if (presets.length > 1 || presets.some((name) => name !== conventionalPreset && name !== angularPreset)) {
     throw new Error(
-      `Load a Conventional Commits parser preset and type enum in ${commitlintConfig} to calculate release versions.`
+      `${location} can extend only ${conventionalPreset} or ${angularPreset} for release classification.`
     );
   }
+  if (parserPreset !== undefined && parserPreset !== conventional.parserPreset) {
+    throw new Error(
+      `Unsupported parserPreset in ${location}. Use a supported commitlint preset for release classification.`
+    );
+  }
+  if (!isRecord(rules)) throw new Error(`Expected commitlint rules at ${location}.`);
 
+  const angular = presets[0] === angularPreset;
+  const configuredTypes = rules['type-enum'];
+  const conventionalTypes = conventional.rules['type-enum'][2];
+  const { condition, argument } =
+    configuredTypes === undefined
+      ? {
+          condition: 'always',
+          argument: angular ? conventionalTypes.filter((type) => type !== 'chore') : conventionalTypes
+        }
+      : readClassificationRule(configuredTypes, location, 'type-enum');
+  if (condition !== undefined && (!Array.isArray(argument) || !argument.every((type) => typeof type === 'string'))) {
+    throw new Error(`Expected a type-enum string array in ${location}.`);
+  }
+  const types = new Set(Array.isArray(argument) ? argument : []);
+  const exclamation = rules['subject-exclamation-mark'];
+  // Angular's historical preset leaves out chore and rejects a breaking header bang.
+  const presetBangCondition = angular ? 'never' : undefined;
+  const bangCondition =
+    exclamation === undefined
+      ? presetBangCondition
+      : readClassificationRule(exclamation, location, 'subject-exclamation-mark').condition;
+  return {
+    angularParser: angular && parserPreset === undefined,
+    allowedType: (type: string) => condition === undefined || types.has(type) === (condition === 'always'),
+    bangCondition
+  };
+};
+
+const angularParser: ParserOptions = { headerPattern: /^(\w*)(?:\((.*)\))?!?: (.*)$/ };
+
+const createBumpClassifier = (git: Git) => {
+  const policies = new Map<string | undefined, ReturnType<typeof readCommitPolicy>>();
+  let conventionalParser: Promise<ParserOptions> | undefined;
   return async (entry: HistoryCommit, affected: readonly string[]): Promise<ReleaseBump> => {
     const { sha, subject, message } = entry;
     const context = `Commit ${sha} affects ${affected.join(', ')}`;
@@ -54,6 +130,12 @@ const loadBumpClassifier = async () => {
         `${context}: release title requires verified release evidence for ${JSON.stringify(subject)}. Fetch all tags and verify publication.`
       );
     }
+    const content = readRegularSourceFile(git, sha, commitlintConfig);
+    const policy = policies.get(content) ?? readCommitPolicy(content, `${sha}:${commitlintConfig}`);
+    policies.set(content, policy);
+    const parserOptions = policy.angularParser
+      ? angularParser
+      : await (conventionalParser ??= installedConventionalParser());
     let commit: Awaited<ReturnType<typeof parse>>;
     try {
       commit = await parse(message, undefined, parserOptions);
@@ -65,10 +147,17 @@ const loadBumpClassifier = async () => {
     if (!type || (!stockRevert && !commit.subject?.trim())) {
       throw new Error(`${context}: expected a Conventional Commits header, received ${JSON.stringify(subject)}.`);
     }
-    if (!supportedTypes.includes(type)) {
+    if (!policy.allowedType(type)) {
       throw new Error(`${context}: unsupported commit type ${JSON.stringify(type)} in ${JSON.stringify(subject)}.`);
     }
-    if (commit.notes.length > 0) return 'major';
+    const bang = commit.header?.endsWith(`!: ${commit.subject}`) ?? false;
+    if (policy.bangCondition === 'never' && bang) {
+      throw new Error(`${context}: use a BREAKING CHANGE footer for ${JSON.stringify(subject)}.`);
+    }
+    if (policy.bangCondition === 'always' && !bang) {
+      throw new Error(`${context}: expected a breaking change marker in ${JSON.stringify(subject)}.`);
+    }
+    if (bang || commit.notes.length > 0) return 'major';
     return type === 'feat' ? 'minor' : 'patch';
   };
 };
@@ -87,8 +176,8 @@ export const createChangesetInput = (
   return { id, summary: contributions.map(({ subject }) => subject).join('\n\n'), releases: [{ name, type }] };
 };
 
-export const groupReleaseChanges = async ({ history, impact }: Options): Promise<AppReleaseChanges[]> => {
-  const classifyBump = await loadBumpClassifier();
+export const groupReleaseChanges = async ({ cwd, history, impact }: Options): Promise<AppReleaseChanges[]> => {
+  const classifyBump = createBumpClassifier(gitIn(cwd));
   const unreleasedShas = new Map(
     Object.values(history.apps).map(({ packageName, commits }) => [packageName, new Set(commits.map(({ sha }) => sha))])
   );

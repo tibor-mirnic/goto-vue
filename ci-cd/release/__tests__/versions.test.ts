@@ -51,7 +51,7 @@ const commit = (message: string) => {
 
 const versions = (sourceSha: string) => {
   const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
-  return calculateReleaseVersions({ history, impact: mapReleaseImpact({ cwd, history }) });
+  return calculateReleaseVersions({ cwd, history, impact: mapReleaseImpact({ cwd, history }) });
 };
 
 const appReason = (path: string) => [{ kind: 'app', path }];
@@ -67,6 +67,78 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+
+test('uses the commitlint type policy at each affected commit and ignores working tree edits', async () => {
+  const policy = (types: string[]) =>
+    JSON.stringify({ extends: ['@commitlint/config-conventional'], rules: { 'type-enum': [2, 'always', types] } });
+  write('.commitlintrc.json', policy(['maintain']));
+  write(backendFile, 'handle expired jobs');
+  const first = commit('maintain: handle expired jobs');
+  write('.commitlintrc.json', policy(['fix']));
+  write(backendFile, 'retry failed jobs');
+  const sourceSha = commit('fix: retry failed jobs');
+  write('.commitlintrc.json', '{\n');
+
+  const [app] = await versions(sourceSha);
+  expect(app.bump).toBe('patch');
+  expect(app.contributions.map(({ sha }) => sha)).toEqual([first, sourceSha]);
+});
+
+test('rejects a historical commitlint extension managed by the checkout', async () => {
+  write('.commitlintrc.json', JSON.stringify({ extends: ['./commitlint-custom.cjs'] }));
+  write('commitlint-custom.cjs', 'throw new Error("This module must never be loaded.");');
+  write(backendFile, 'handle expired jobs');
+  const sourceSha = commit('fix: handle expired jobs');
+
+  await expect(versions(sourceSha)).rejects.toThrow(/\.commitlintrc\.json.*only.*@commitlint\/config-conventional/i);
+});
+
+test('honors the historical Angular parser and its restriction on breaking headers', async () => {
+  write('.commitlintrc.json', JSON.stringify({ extends: ['@commitlint/config-angular'] }));
+  write(backendFile, 'remove the legacy handler');
+  const footer = commit('feat: remove the legacy handler\n\nBREAKING CHANGE: remove the queue fallback');
+  await expect(versions(footer)).resolves.toEqual([expect.objectContaining({ bump: 'major' })]);
+
+  write(backendFile, 'remove the legacy queue');
+  const bang = commit('feat!: remove the legacy queue');
+  await expect(versions(bang)).rejects.toThrow(/use a BREAKING CHANGE footer/);
+});
+
+test.each([
+  { rule: [2, 'always'], subject: 'feat!: remove deprecated fields', bump: 'major', proposedVersion: '1.0.0' },
+  { rule: [0], subject: 'fix(queue-runner)!: change the job format', bump: 'major', proposedVersion: '1.0.0' },
+  { rule: [0], subject: 'feat: document the status!: queued', bump: 'minor', proposedVersion: '0.1.0' }
+])(
+  'classifies a historical Angular header $subject with subject-exclamation-mark set to $rule',
+  async ({ rule, subject, bump, proposedVersion }) => {
+    write(
+      '.commitlintrc.json',
+      JSON.stringify({ extends: ['@commitlint/config-angular'], rules: { 'subject-exclamation-mark': rule } })
+    );
+    write(backendFile, 'changed worker');
+    const sha = commit(subject);
+
+    await expect(versions(sha)).resolves.toEqual([
+      expect.objectContaining({
+        packageName: backend,
+        bump,
+        proposedVersion,
+        contributions: [{ sha, subject, reasons: appReason(backendFile) }]
+      })
+    ]);
+  }
+);
+
+test('requires a historical Angular breaking header when configured to always use the marker', async () => {
+  write(
+    '.commitlintrc.json',
+    JSON.stringify({ extends: ['@commitlint/config-angular'], rules: { 'subject-exclamation-mark': [2, 'always'] } })
+  );
+  write(backendFile, 'changed worker');
+  const sha = commit('fix: document the status!: queued');
+
+  await expect(versions(sha)).rejects.toThrow(/expected a breaking change marker/);
+});
 
 test('calculates first patch and minor versions independently from a direct push with misleading scopes', async () => {
   write(backendFile, 'first backend change');
@@ -136,7 +208,7 @@ test('gives Changesets one ordered input per affected app with its highest bump'
     }
   ]);
   const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
-  const grouped = () => groupReleaseChanges({ history, impact: mapReleaseImpact({ cwd, history }) });
+  const grouped = () => groupReleaseChanges({ cwd, history, impact: mapReleaseImpact({ cwd, history }) });
   const inputs = (await grouped()).map(({ changeset }) => changeset);
   expect(inputs).toEqual([
     {

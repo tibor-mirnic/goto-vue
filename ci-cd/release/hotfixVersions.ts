@@ -1,4 +1,4 @@
-import { versionPattern } from './manifests.ts';
+import { versionPattern } from './releaseValidation.ts';
 
 const stableVersionName = new RegExp(`^${versionPattern}$`);
 const hotfixVersionName = new RegExp(`^(${versionPattern})-hotfix\\.([1-9][0-9]*)$`);

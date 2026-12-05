@@ -20,8 +20,8 @@ const git = (directory: string, ...args: string[]) =>
       GIT_AUTHOR_NAME: 'Release Fixture',
       GIT_AUTHOR_EMAIL: 'fixture@example.test',
       GIT_AUTHOR_DATE: '@1700000000 +0000',
-      GIT_COMMITTER_NAME: 'Release Fixture',
-      GIT_COMMITTER_EMAIL: 'fixture@example.test',
+      GIT_COMMITTER_NAME: 'Goto Release',
+      GIT_COMMITTER_EMAIL: 'release@goto-vue.invalid',
       GIT_COMMITTER_DATE: '@1700000000 +0000'
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -123,6 +123,37 @@ test('advances main and publishes all annotated tags in one atomic push without 
   assertPublished();
   expect(git(cwd, 'show-ref')).toBe(localRefs);
   expect(readFileSync(join(cwd, '.git/config'), 'utf8')).toBe(config);
+});
+
+test('publishes the selected stable branch with the source identity and preserves its tags on retry', () => {
+  const mainSha = sourceSha;
+  const branchRef = 'refs/heads/releases/stable';
+  const write = (path: string, content: object) => {
+    mkdirSync(join(cwd, path.split('/')[0]), { recursive: true });
+    writeFileSync(join(cwd, path), JSON.stringify(content));
+  };
+  write('.changeset/config.json', { baseBranch: 'releases/stable' });
+  write('ci-cd/release.yaml', { schemaVersion: 1, git: { identity: { name: 'Sample CI', email: 'ci@example.test' } } });
+  git(cwd, 'add', '.changeset/config.json', 'ci-cd/release.yaml');
+  tree = git(cwd, 'write-tree');
+  sourceSha = commit(cwd, 'ci: configure stable publication', mainSha);
+  candidateSha = commit(cwd, 'chore: release 2 apps', sourceSha);
+  git(cwd, 'push', 'origin', `${sourceSha}:${branchRef}`);
+  write('ci-cd/release.yaml', {
+    schemaVersion: 1,
+    git: { identity: { name: 'Changed CI', email: 'ci@example.test' } }
+  });
+
+  expect(publish()).toMatchObject({ status: 'completed', branchRef, branchSha: candidateSha });
+  expect(git(remote, 'rev-parse', mainRef)).toBe(mainSha);
+  const refs = remoteRefs();
+  for (const tag of gitTags) {
+    expect(git(remote, 'cat-file', 'tag', `refs/tags/${tag}`)).toContain(
+      'tagger Sample CI <ci@example.test> 1700000000 +0000'
+    );
+  }
+  expect(publish()).toMatchObject({ status: 'completed', branchRef, branchSha: candidateSha });
+  expect(remoteRefs()).toBe(refs);
 });
 
 test('rejects a candidate whose sole parent is not the leased source', () => {

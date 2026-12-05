@@ -17,6 +17,7 @@ import {
 import { createManifestReader } from './manifests.ts';
 import { type ReleasePlan, type StableReleaseSelection, previewStableRelease, projectStableRelease } from './plan.ts';
 import { formatReleaseFiles, requireFormatter } from './releaseTools.ts';
+import { checkStableSourceRef, readStableBranchRef } from './stableBranch.ts';
 import { type AppReleaseIntent, type ChangesetInput, createChangesetInput } from './versions.ts';
 
 type Stage =
@@ -29,8 +30,6 @@ type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNam
 type CheckoutOptions = { cwd: string; sourceRef?: string };
 type StableOptions = CheckoutOptions & { stable: StableReleaseSelection; plan?: undefined; hotfix?: undefined };
 type HotfixOptions = CheckoutOptions & { stable?: undefined; plan: HotfixVersionPlan; hotfix: HotfixSelectionOptions };
-
-const mainRef = 'refs/heads/main';
 
 const checkReleaseSource = (
   git: ReturnType<typeof gitIn>,
@@ -59,17 +58,24 @@ const checkReleaseSource = (
     return headRef;
   }
 
-  if (sourceRef !== undefined && sourceRef !== mainRef) {
-    throw new Error(`Release preparation requires main. Received source ref ${JSON.stringify(sourceRef)}.`);
+  const branchRef = readStableBranchRef(git, sourceSha);
+  const branch = branchRef.slice('refs/heads/'.length);
+  if (sourceRef !== undefined && sourceRef !== branchRef) {
+    throw new Error(
+      `Release preparation requires ${branch}. Expected ${branchRef}. Received source ref ${JSON.stringify(sourceRef)}.`
+    );
   }
   if (headRef === 'HEAD' && sourceRef === undefined) {
-    throw new Error('Release preparation requires main. A detached main checkout needs sourceRef "refs/heads/main".');
+    throw new Error(
+      `Release preparation requires ${branch}. A detached ${branch} checkout needs sourceRef "${branchRef}".`
+    );
   }
-  if (headRef !== 'HEAD' && headRef !== mainRef) {
-    throw new Error(`Release preparation requires main. Checkout is attached to ${headRef}.`);
+  if (headRef !== 'HEAD' && headRef !== branchRef) {
+    throw new Error(`Release preparation requires ${branch}. Checkout is attached to ${headRef}.`);
   }
-  if (git('for-each-ref', '--format=%(refname) %(objectname)', mainRef).trim() !== `${mainRef} ${sourceSha}`) {
-    throw new Error('The initial checkout must provide a local main branch at the planned SHA.');
+  const refs = git('for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', branchRef).split('\n');
+  if (!refs.includes(`${branchRef}\0${sourceSha}\0`)) {
+    throw new Error(`The initial checkout must provide a local ${branch} branch at the planned SHA.`);
   }
   return headRef;
 };
@@ -208,5 +214,12 @@ const prepareCandidate = async (options: StableOptions | HotfixOptions, report?:
 export const createReleaseCandidate = (options: HotfixOptions, report?: ReportProgress) =>
   prepareCandidate(options, report);
 
-export const prepareStableRelease = (options: StableOptions, report?: ReportProgress) =>
-  options.stable.changes.length ? prepareCandidate(options, report) : previewStableRelease(options.cwd, options.stable);
+export const prepareStableRelease = async (options: StableOptions, report?: ReportProgress) => {
+  if (options.stable.changes.length) return prepareCandidate(options, report);
+  const { cwd, stable, sourceRef } = options;
+  if (sourceRef !== undefined) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+    checkStableSourceRef(gitIn(cwd, env), stable.history.sourceSha, sourceRef);
+  }
+  return previewStableRelease(cwd, stable);
+};
