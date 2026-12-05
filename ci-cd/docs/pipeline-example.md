@@ -93,3 +93,52 @@ Save preparation stdout in a trusted runner directory outside the checkout. Pass
 Use Docker Buildx with a builder that supports pushes by digest, such as `docker-container`. Pass `--builder "$BUILDX_BUILDER"` when the runner selects a named builder. Put `crane` v0.22.1 on the runner’s `PATH` and configure scoped registry credentials through Docker’s configuration or credential helper for both tools. Allow a single authorized writer per candidate tag or enforce candidate tag immutability in the registry. The command saves each build digest in a receipt before writing its candidate tag. A retry accepts an existing tag only when it matches the retained receipt.
 
 The wrapper passes the file and flags to `vpx --silent ci-cd/release.ts --images`. Progress goes to stderr. After all candidate tags resolve to the expected digests, stdout contains one JSON object with `status: release`, `sourceSha`, `candidateSha` and `images`. Each image has `packageName`, `directory`, `version`, `repository`, `candidateTag` and `digest`. Combine `repository` and `digest` as `<repository>@<digest>` for an immutable image reference. An explicit invocation with `no-release` preparation JSON returns `status: no-release` and `sourceSha` without registry access.
+
+## Planned hotfix job
+
+This example reuses the full checkout, install, build, lint and test jobs above. The runner receives the hotfix selection from an authorized release request and checks it against the trusted push event. The example selects `refs/heads/maintenance/vite-1.4`, an arbitrary branch name, for one app's published stable tag.
+
+```yaml
+# Example values supplied by the trusted runner.
+trusted_hotfix_selection:
+  base_tag: '@goto/vite-app-1.4.2'
+  branch_ref: refs/heads/maintenance/vite-1.4
+  source_sha: approved_source_sha
+
+jobs:
+  planned_hotfix:
+    needs: [lint, test]
+    if: >-
+      trusted_hotfix_selection exists and event.kind == push
+      and event.ref == trusted_hotfix_selection.branch_ref
+      and event.sha == trusted_hotfix_selection.source_sha
+    steps:
+      - planned_prepare_hotfix:
+          base_tag: trusted_hotfix_selection.base_tag
+          branch_ref: trusted_hotfix_selection.branch_ref
+          source_sha: event.sha
+          output: candidate
+
+      - if: candidate.status == release
+        planned_verify_candidate_images:
+          preparation: candidate
+          output: verified_images
+
+      - if: verified_images exists and verified_images.status == release
+        planned_publish_git:
+          atomic: true
+          branch_ref: trusted_hotfix_selection.branch_ref
+          expected_branch_tip: candidate.sourceSha
+          commit: candidate.candidateSha
+          version_tags: candidate.gitTags
+          image_digests: verified_images.images
+          output: published_git
+
+      - if: published_git exists
+        planned_publish_image_aliases:
+          images: verified_images.images
+```
+
+Preparation verifies the annotated base tag, the source tip and its first-parent ancestry. Before publishing, recheck that the selected branch owns the app and target patch. The server checks the expected branch tip and requires the tag ref to be absent before it updates both refs atomically. Confirm the Git result before adding the image alias to the verified digest.
+
+The first hotfix in this example publishes Git tag `@goto/vite-app-1.4.3-hotfix.1` and image alias `registry.example/team/goto/vite-app:1.4.3-hotfix.1`. The next published fix uses `@goto/vite-app-1.4.3-hotfix.2` and `registry.example/team/goto/vite-app:1.4.3-hotfix.2`. Retain the saved candidate and verified image result across retries so an interrupted run can finish with the same version and digest. [Hotfix numbering and integration into main](release-planner.md#hotfix-versions)

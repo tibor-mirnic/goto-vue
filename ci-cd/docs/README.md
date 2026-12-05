@@ -4,6 +4,8 @@ Follow a provider-neutral example from checkout through image verification and p
 
 The read-only planner previews which of `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app` need a version bump and produces a JSON plan. [Run the release planner](release-planner.md)
 
+The hotfix versioning rules cover the patch target, sequence, Git tags and image version aliases for the planned workflow. [Hotfix versions](release-planner.md#hotfix-versions)
+
 Prepare a versioned local commit after validation and verify the exact SHA for the image build. [Prepare and verify a release candidate](release-candidate.md)
 
 Exercise the candidate handoff, registry retries and digest-based delivery with a disposable local registry. [Run the release rehearsal](release-rehearsal.md)

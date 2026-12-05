@@ -81,3 +81,19 @@ The commit hook enforces a separate 100-character limit per body line. Each rele
 Set `--source-sha` to `6e29b1882db8ea40387f56526257fb165c8912d6`, the same commit as `--onboarding-sha`, to reproduce a successful `no-release` plan.
 
 The direct command writes one JSON object to stdout and exits `0` for either outcome. Stage progress and completion go to stderr. Invalid input or a planning failure, such as missing required onboarding or incomplete tagged release evidence, prints a diagnostic to stderr and exits `1` without plan JSON on stdout. In CI, check the exit status before reading the file.
+
+## Hotfix versions
+
+The internal release code calculates and recognizes hotfix versions. Support in the release CLI, including hotfix planning, candidate preparation and publication, is planned.
+
+A hotfix uses the next patch version after its published stable base and adds a one-based `-hotfix.N` suffix. Successive published fixes for the same app and target patch increment `N`. The following example shows how the manifest version appears in both the Git tag and the image version alias.
+
+| Release               | Manifest version | Git tag                         | Image version alias                                  |
+| --------------------- | ---------------- | ------------------------------- | ---------------------------------------------------- |
+| Published stable base | `1.4.2`          | `@goto/vite-app-1.4.2`          | `registry.example/team/goto/vite-app:1.4.2`          |
+| First hotfix          | `1.4.3-hotfix.1` | `@goto/vite-app-1.4.3-hotfix.1` | `registry.example/team/goto/vite-app:1.4.3-hotfix.1` |
+| Second hotfix         | `1.4.3-hotfix.2` | `@goto/vite-app-1.4.3-hotfix.2` | `registry.example/team/goto/vite-app:1.4.3-hotfix.2` |
+
+The planned workflow takes one app's published stable tag, the selected branch ref and its source SHA. The branch can have any valid name and must include the base release in its first-parent history. Each app and target patch has one active branch. Publication advances that branch and creates the annotated Git tag in one atomic push, then assigns the image alias to the verified digest. A retry of the same candidate keeps its assigned version and resumes publication with the original digest.
+
+Carry the source fix forward to `main` through the usual integration workflow. Keep the hotfix version and release metadata on the selected branch so the next stable release on `main` calculates its version from the integrated change.
