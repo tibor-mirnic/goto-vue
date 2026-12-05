@@ -1,6 +1,6 @@
 # CI/CD pipeline example
 
-This provider-neutral YAML shows the job dependencies and the release commands from `package.json`. Jobs share one checkout of the selected source, along with its installed dependencies and build outputs. The runner's `capture_json` saves stdout to the named file only after the command succeeds, then exposes the parsed result. Deployment and promotion are planned.
+This provider-neutral YAML shows the job dependencies and the release commands from `package.json`. Jobs share one checkout of the selected source, along with its installed dependencies and build outputs. The runner's `capture_json` saves stdout to the named file only after the command succeeds, then exposes the parsed result. The planned deployment jobs use the [promotion rules below](#development-verification-and-production-promotion).
 
 ```yaml
 checkout:
@@ -70,21 +70,21 @@ jobs:
           as: published_release
           file: $release_dir/published-release.json
 
+  # For a hotfix run, these jobs depend on hotfix_release below.
   development:
     needs: [release]
     if: published_release exists and published_release.status == completed
     planned_deploy:
       trigger: automatic
-      images: published_release.images
-      image_reference: repository@digest
+      input: published-release
+      save_on_success: verified-development
 
   production:
     needs: [release, development]
-    if: published_release exists and published_release.status == completed
+    if: development.succeeded
     planned_deploy:
-      trigger: manual
-      images: published_release.images
-      image_reference: repository@digest
+      trigger: manual-for-release-run
+      inputs: [published-release, verified-development]
 ```
 
 Point local `main` at the selected commit before preparation. Pass `--onboarding-sha` while an app needs the baseline. A push to `main` provides the trusted ref and SHA. A pull request targeting `main` is ineligible. Preparation returns `no-release` when no version bumps are needed, ending the run before registry login. [Candidate prerequisites](release-candidate.md)
@@ -176,6 +176,54 @@ jobs:
 ```
 
 The hotfix attempt file combines the original protected context with the candidate SHA read directly from detached `HEAD` immediately after successful preparation. The runner writes and protects this file before handing off preparation and image JSON to later steps. Retain the attempt file with the original trusted source and branch across retries. Restrict writes to the trusted runner and keep all these files outside the checkout. The image and publication commands reconstruct the expected hotfix record from those inputs and Git, then compare it to the supplied handoffs. For an explicit no-release handoff, pass the original context without a candidate SHA. [Hotfix numbering and integration into main](release-planner.md#hotfix-versions)
+
+## Development verification and production promotion
+
+For a completed publication from `release` or `hotfix_release`, the runner uploads `published-release.json` in the immutable, protected `published-release` artifact. Pin `VITE_PLATFORM` with that artifact when Vite is released. Each target validates the saved JSON with `readPublishedRelease` and uses its released apps and `repository@digest` references. A no-release result skips deployment. An invalid publication or an app without a target mapping stops the job. Serialize deployment attempts per environment through delivery and verification. [Published release reader](../deploy/publishedRelease.ts)
+
+Use the same delivery steps on both targets. For the selected Hono and Nuxt services, use `docker compose up -d --no-deps` with the target's own project and env file. Update only their image references and verify the running reference, image ID and HTTP responses. For Vite, use `crane export` with the saved digest and platform, stage the extracted tree, then compare its full file manifest to a readback from the staged origin before activating it. Verify the active origin and distribution routes after the switch. Skip the delivery steps for apps absent from the publication. [Compose commands and checks](local-stack.md#run-published-hono-and-nuxt-images) · [Vite extraction and routes](../../README.md#deploy-the-vite-static-build)
+
+Generate the same Vite manifest for the extracted files and each origin readback. Use Bash and `sha256sum`, with `site` pointing to the local tree and `manifest` set to an absolute path outside it.
+
+```bash
+set -euo pipefail
+(
+  cd "$site"
+  test -f index.html
+  test -z "$(find . ! -type d ! -type f -print)"
+  printf '%s\n' "$VITE_PLATFORM"
+  find . -type f -exec sha256sum -- {} + | LC_ALL=C sort
+) > "$manifest"
+```
+
+After every selected app passes its development checks, save `verified-development` using the runner's success-only artifact upload. Include an exact copy of `published-release.json` and, when Vite was selected, the verified active origin manifest as `vite-site.txt`. Keep the artifact immutable and tied to the successful development job of that release run. An interrupted or failed attempt leaves no eligible evidence.
+
+Production requires manual approval for a specific release run and its successful development artifact. Fetch the two artifacts by their immutable IDs from that run and require the development job's success before using the files. From the workspace root, set `publication` to the saved JSON and `verified_dev` to the downloaded development artifact directory. Run this gate before obtaining production target credentials or writing to the target.
+
+```bash
+set -euo pipefail
+cmp "$publication" "$verified_dev/published-release.json"
+VITE_IMAGE=$(node --input-type=module -e '
+  import { readPublishedRelease } from "./ci-cd/deploy/publishedRelease.ts";
+  const release = readPublishedRelease(process.argv[1]);
+  if (release.status !== "completed") throw new Error("Expected a completed release.");
+  const vite = release.images.find(({ directory }) => directory === "apps/vite");
+  process.stdout.write(vite?.imageReference ?? "");
+' "$publication")
+if [ -n "$VITE_IMAGE" ]; then
+  test -s "$verified_dev/vite-site.txt"
+else
+  test ! -e "$verified_dev/vite-site.txt"
+fi
+```
+
+For Vite, also extract the saved digest and generate its manifest locally before production target writes. Match it against development, then require the same match for the staged and active production origin readbacks.
+
+```bash
+cmp "$verified_dev/vite-site.txt" "$manifest"
+```
+
+For a deployment retry, select the same saved artifacts and platform. Inspect each selected service's running image and HTTP response or the active Vite origin and routes. Keep delivery that already matches and retry the failed work. Recheck every selected app before reporting success. Retry and promotion begin with the saved publication and use only deployment steps.
 
 ## Runner setup and retries
 
