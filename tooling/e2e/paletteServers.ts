@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { statSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -9,6 +11,8 @@ type Mode = 'production' | 'mock' | 'off' | 'unset';
 
 const workspace = fileURLToPath(new URL('../../', import.meta.url));
 const loopback = '127.0.0.1';
+const apiEntry = 'apps/api/dist/index.js';
+const nuxtEntry = 'apps/nuxt/.output/server/index.mjs';
 
 const listenOnLoopback = async () => {
   const server = createServer();
@@ -111,7 +115,15 @@ const waitForServer = async (server: ReturnType<typeof launch>, readyUrl: string
   }
 };
 
-export const createPaletteServers = async (host: Host) => {
+export const createPaletteServers = async (host: Host, project: string) => {
+  const usePrebuilt = project === 'production' && process.env.E2E_USE_PREBUILT === '1';
+  if (usePrebuilt) {
+    for (const entry of [apiEntry, host === 'vite' ? 'apps/vite/dist/index.html' : nuxtEntry]) {
+      if (!statSync(join(workspace, entry), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`Missing prebuilt E2E output: ${entry}. Run pnpm run ci-cd:build first.`);
+      }
+    }
+  }
   const { webPort, apiPort } = await reservePorts();
   const origin = `http://${loopback}:${webPort}`;
   const apiOrigin = `http://${loopback}:${apiPort}`;
@@ -134,8 +146,8 @@ export const createPaletteServers = async (host: Host) => {
 
   const startApi = async () => {
     api = await start(
-      'pnpm',
-      ['exec', 'vpx', 'apps/api/src/index.ts'],
+      usePrebuilt ? process.execPath : 'pnpm',
+      usePrebuilt ? [apiEntry] : ['exec', 'vpx', 'apps/api/src/index.ts'],
       {
         ...process.env,
         HOST: loopback,
@@ -169,15 +181,17 @@ export const createPaletteServers = async (host: Host) => {
       return;
     }
 
-    const build = launchOwned('pnpm', ['exec', 'vp', 'run', '--no-cache', `@goto/${host}-app#build`], env);
-    if ((await build.closed) !== 0) throw build.failure();
+    if (!usePrebuilt) {
+      const build = launchOwned('pnpm', ['exec', 'vp', 'run', '--no-cache', `@goto/${host}-app#build`], env);
+      if ((await build.closed) !== 0) throw build.failure();
+    }
     if (host === 'vite') {
       web = await start('pnpm', ['--filter', '@goto/vite-app', 'run', 'preview', ...listen], env, readyUrl);
       return;
     }
     web = await start(
       process.execPath,
-      ['apps/nuxt/.output/server/index.mjs'],
+      [nuxtEntry],
       {
         ...env,
         NITRO_HOST: loopback,

@@ -12,8 +12,8 @@ const mockColors = ['coral', 'violet'];
 
 const test = base.extend<{ servers: Awaited<ReturnType<typeof createPaletteServers>> }>({
   // oxlint-disable-next-line no-empty-pattern -- Playwright requires fixture dependency destructuring.
-  servers: async ({}, use) => {
-    const servers = await createPaletteServers('nuxt');
+  servers: async ({}, use, testInfo) => {
+    const servers = await createPaletteServers('nuxt', testInfo.project.name);
     try {
       await use(servers);
     } finally {
