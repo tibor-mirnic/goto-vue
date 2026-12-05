@@ -343,6 +343,7 @@ test('verifies the first and second prepared hotfix images and rejects changes t
   const branch = 'customer-recovery';
   const branchRef = `refs/heads/${branch}`;
   const targetVersion = '0.0.2';
+  const priorHotfixTag = `${packageName}-${targetVersion}-hotfix.1`;
   const activeBranches = [{ packageName, targetVersion, branchRef }];
   const imageAnnotation = ({ repository, digest }: { repository: string; digest: string }) =>
     `Image: ${repository}@${digest}`;
@@ -401,6 +402,9 @@ test('verifies the first and second prepared hotfix images and rejects changes t
       releaseCommitMessage,
       gitTags: [gitTag],
       hotfix: expected,
+      ...(sequence === 2 && {
+        priorHotfixTags: [{ name: priorHotfixTag, objectSha: git('rev-parse', `refs/tags/${priorHotfixTag}`) }]
+      }),
       images
     });
     const traceBefore = trace();

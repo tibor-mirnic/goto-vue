@@ -84,7 +84,7 @@ The direct command writes one JSON object to stdout and exits `0` for either out
 
 ## Hotfix versions
 
-The internal release APIs can plan and prepare an explicit hotfix, stage its candidate image and verify the inputs to publication. Atomic Git publication, release image aliases and hotfix CLI integration are planned.
+The internal release APIs can plan and prepare an explicit hotfix, stage and verify its candidate image and publish its Git refs atomically. Release image aliases and hotfix CLI integration are planned.
 
 A hotfix uses the next patch version after its published stable base and adds a one-based `-hotfix.N` suffix. Successive published fixes for the same app and target patch increment `N`. The following example shows how the manifest version appears in both the Git tag and the image version alias.
 
@@ -104,6 +104,6 @@ A saved attempt carries the verified app, stable base tag and object IDs, patch 
 
 Preparation verifies the plan against the trusted selection and active branch bindings. Changesets updates the selected app's manifest and changelog, and preparation leaves the one-parent candidate at detached `HEAD` with the selected branch still at the source. Save the `hotfix` record alongside the candidate. Supply the expected record and active branch bindings from trusted runner state when reading the preparation and image results. The image and publication-input stages verify the record against Git and bind the same record to the candidate staging tag and its verified digest.
 
-Planning reads the trusted snapshot and assigns a version. The planned publication step rechecks the server's branch and tag refs and settles concurrent plans by advancing the branch and creating the annotated tag in a single atomic push. After confirming Git publication, it assigns the image alias to the verified digest.
+Planning reads the trusted snapshot and assigns a version. Publication rechecks the trusted branch binding and the server's branch and tag refs. The selected branch advance and creation of the annotated version tag happen in one atomic push. A competing branch that loses the version tag race keeps its original tip. The planned image alias step uses the verified digest after Git publication is confirmed. [Git publication](README.md#git-publication)
 
 Carry the source fix forward to `main` through the usual integration workflow. Keep the hotfix version and release metadata on the selected branch so the next stable release on `main` calculates its version from the integrated change.

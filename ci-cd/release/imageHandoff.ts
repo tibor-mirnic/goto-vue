@@ -5,7 +5,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkCandidateWorktree } from './candidateTree.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
-import { type HotfixSelectionOptions, type HotfixVersionPlan, createHotfixReleasePlan } from './hotfixPlan.ts';
+import {
+  type HotfixSelectionOptions,
+  type HotfixTagEvidence,
+  type HotfixVersionPlan,
+  inspectHotfixPlan
+} from './hotfixPlan.ts';
 import { isImageRegistryHost, isImageRepository, isImageRepositoryComponent } from './imageReference.ts';
 import { type Git, checkManifestVersionChange, createManifestReader } from './manifests.ts';
 
@@ -92,7 +97,11 @@ const readImageApps = (
   return apps;
 };
 
-const verifyHotfixSelection = (input: Record<string, unknown>, { hotfix, cwd, sourceSha }: Options, git: Git) => {
+const verifyHotfixSelection = (
+  input: Record<string, unknown>,
+  { hotfix, cwd, sourceSha }: Options,
+  git: Git
+): { hotfix?: HotfixVersionPlan; priorHotfixTags?: readonly HotfixTagEvidence[] } => {
   if (!hotfix) {
     if ('hotfix' in input) throw new Error('Provide the independent hotfix selection for this preparation result.');
     return {};
@@ -110,7 +119,7 @@ const verifyHotfixSelection = (input: Record<string, unknown>, { hotfix, cwd, so
   }
 
   const { baseTag, branchRef } = expected;
-  const verified = createHotfixReleasePlan({
+  const { plan: verified, priorHotfixTags } = inspectHotfixPlan({
     cwd,
     git,
     selection: { baseTag, branchRef, sourceSha },
@@ -123,7 +132,7 @@ const verifyHotfixSelection = (input: Record<string, unknown>, { hotfix, cwd, so
   if (!isDeepStrictEqual(verified, expected)) {
     throw new Error('The hotfix selection must match the verified release line and version.');
   }
-  return { hotfix: verified };
+  return { hotfix: verified, ...(priorHotfixTags?.length && { priorHotfixTags }) };
 };
 
 export const readImageHandoff = (json: string, options: Options) => {

@@ -3,17 +3,26 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { parseReleaseTagAnnotation } from './evidence.ts';
+import { formatReleaseTag, parseReleaseTagAnnotation } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
+import type { HotfixTagEvidence, HotfixVersionPlan } from './hotfixPlan.ts';
+import { parseHotfixVersion } from './hotfixVersions.ts';
 import type { Git } from './manifests.ts';
 import type { verifyPublicationInputs } from './publicationInputs.ts';
 
 type VerifiedRelease = Extract<Awaited<ReturnType<typeof verifyPublicationInputs>>, { status: 'release' }>;
-type Release = Pick<VerifiedRelease, 'sourceSha' | 'candidateSha' | 'gitTags'> & {
+export type PublicationRelease = Pick<VerifiedRelease, 'sourceSha' | 'candidateSha' | 'gitTags'> & {
+  hotfix?: Pick<
+    HotfixVersionPlan,
+    'branchRef' | 'baseTag' | 'baseTagSha' | 'baseSha' | 'packageName' | 'baseVersion' | 'version'
+  >;
+  priorHotfixTags?: readonly HotfixTagEvidence[];
   images: readonly Pick<VerifiedRelease['images'][number], 'repository' | 'digest'>[];
 };
 type Options = { cwd: string; remote?: string };
 type Status = 'fresh' | 'completed' | 'stale';
+type TransportGit = (action: string, ...args: string[]) => string;
+type Inspection = { status: Status; branchRef: string; branchSha: string };
 
 const mainRef = 'refs/heads/main';
 const localGitEnvironment = {
@@ -36,14 +45,25 @@ const readRemote = (git: Git, remote: string, action: string, ...args: string[])
   }
 };
 
-const readRemoteRefs = (git: Git, remote: string, address: string, refs: readonly string[]) => {
-  const lines = readRemote(git, remote, 'read publication refs', 'ls-remote', '--refs', '--', address, ...refs);
+const readRemoteRefs = (git: TransportGit, address: string, refs: readonly string[]) => {
+  const lines = git(
+    'read publication refs',
+    '-c',
+    'protocol.version=2',
+    'ls-remote',
+    '--refs',
+    '--symref',
+    '--',
+    address,
+    ...refs
+  );
   const snapshot = new Map<string, string>();
   for (const line of lines.trimEnd().split('\n').filter(Boolean)) {
     const [sha, ref, extra] = line.split('\t');
     if (!ref || extra !== undefined) throw new Error('Could not read the remote publication refs.');
     // Git's patterns can also match the suffix of an unrelated ref name.
     if (!refs.includes(ref)) continue;
+    if (sha.startsWith('ref: ')) throw new Error(`Remote publication ref ${ref} must be a direct ref.`);
     if (snapshot.has(ref)) throw new Error(`Git advertised multiple values for ${ref}.`);
     requireSha(ref, sha);
     snapshot.set(ref, sha);
@@ -51,7 +71,13 @@ const readRemoteRefs = (git: Git, remote: string, address: string, refs: readonl
   return snapshot;
 };
 
-const verifyTag = (git: Git, sha: string, name: string, candidateSha: string, image: Release['images'][number]) => {
+const verifyTag = (
+  git: Git,
+  sha: string,
+  name: string,
+  candidateSha: string,
+  image: PublicationRelease['images'][number]
+) => {
   if (git('cat-file', '-t', sha).trim() !== 'tag') {
     throw new Error(`Remote tag ${name} must be annotated.`);
   }
@@ -67,43 +93,61 @@ const verifyTag = (git: Git, sha: string, name: string, candidateSha: string, im
   }
 };
 
-export const inspectRemoteRelease = (
-  release: Release,
-  { cwd, remote = 'origin' }: Options
-): { status: Status; mainSha: string } => {
-  const environment: NodeJS.ProcessEnv = { ...process.env, ...localGitEnvironment };
-  const git = gitIn(cwd, environment);
-  const pushUrls = readRemote(
-    git,
+const inspectPublication = (
+  release: PublicationRelease,
+  {
+    cwd,
     remote,
-    'read the push destination',
-    'remote',
-    'get-url',
-    '--push',
-    '--all',
-    '--',
-    remote
-  )
-    .replace(/\n$/, '')
-    .split('\n');
-  if (pushUrls.length !== 1 || !pushUrls[0])
-    throw new Error(`Git remote ${JSON.stringify(remote)} must have one push destination.`);
-  const address = `goto-publication:${randomUUID()}`;
-  // Git has already applied the push URL rewrites. Pass that URL in the environment so Git resolves it only once.
-  const configIndex = Number(environment.GIT_CONFIG_COUNT ?? '0');
-  const transportEnvironment = {
-    ...environment,
-    GIT_CONFIG_COUNT: String(configIndex + 1),
-    [`GIT_CONFIG_KEY_${configIndex}`]: `url.${pushUrls[0]}.insteadOf`,
-    [`GIT_CONFIG_VALUE_${configIndex}`]: address
-  };
+    git,
+    address,
+    transportGit,
+    transportEnvironment
+  }: {
+    cwd: string;
+    remote: string;
+    git: Git;
+    address: string;
+    transportGit: TransportGit;
+    transportEnvironment: NodeJS.ProcessEnv;
+  }
+): Inspection => {
+  const { sourceSha, candidateSha, hotfix, priorHotfixTags = [] } = release;
+  const branchRef = hotfix?.branchRef ?? mainRef;
   const tagRefs = release.gitTags.map((tag) => `refs/tags/${tag}`);
-  const snapshot = readRemoteRefs(gitIn(cwd, transportEnvironment), remote, address, [mainRef, ...tagRefs]);
-  const mainSha = snapshot.get(mainRef);
-  if (!mainSha) throw new Error(`Could not read ${mainRef} for Git remote ${JSON.stringify(remote)}.`);
+  const baseRefs = hotfix
+    ? [hotfix.baseVersion, `v${hotfix.baseVersion}`].map(
+        (version) => `refs/tags/${formatReleaseTag(hotfix.packageName, version)}`
+      )
+    : [];
+  const priorTagRefs = priorHotfixTags.map(({ name }) => `refs/tags/${name}`);
+  const snapshot = readRemoteRefs(transportGit, address, [branchRef, ...tagRefs, ...baseRefs, ...priorTagRefs]);
+  const branchSha = snapshot.get(branchRef);
+  if (!branchSha) throw new Error(`Could not read ${branchRef} for Git remote ${JSON.stringify(remote)}.`);
+  if (hotfix) {
+    const baseRef = `refs/tags/${hotfix.baseTag}`;
+    const baseTagSha = snapshot.get(baseRef);
+    if (!baseTagSha || baseTagSha !== hotfix.baseTagSha) {
+      throw new Error(`Remote base tag ${hotfix.baseTag} must match the verified hotfix base tag object.`);
+    }
+    if (baseRefs.every((ref) => snapshot.has(ref))) {
+      throw new Error(`Ambiguous remote hotfix base tags ${baseRefs.join(' and ')}.`);
+    }
+    const version = hotfix.version && parseHotfixVersion(hotfix.version);
+    if (!version || priorHotfixTags.length !== version.counter - 1) {
+      throw new Error(`Hotfix ${hotfix.version} requires its verified prior hotfix tags.`);
+    }
+    for (const [index, { name, objectSha }] of priorHotfixTags.entries()) {
+      const expected = formatReleaseTag(hotfix.packageName, `${version.targetVersion}-hotfix.${index + 1}`);
+      const remoteSha = snapshot.get(priorTagRefs[index]);
+      if (!remoteSha || name !== expected || remoteSha !== objectSha) {
+        throw new Error(`Remote prior hotfix tag ${expected} must match the verified hotfix tag object.`);
+      }
+    }
+  }
 
-  const { sourceSha, candidateSha } = release;
-  if (mainSha === sourceSha && snapshot.size === 1) return { status: 'fresh', mainSha };
+  const hasPlannedTags = tagRefs.some((ref) => snapshot.has(ref));
+  const fresh = branchSha === sourceSha && !hasPlannedTags;
+  if (!hotfix && fresh) return { status: 'fresh', branchRef, branchSha };
 
   const objects = mkdtempSync(join(tmpdir(), 'goto-publication-objects-'));
   try {
@@ -136,22 +180,33 @@ export const inspectRemoteRelease = (
     const firstParents = readRemote(
       reader,
       remote,
-      'read the first-parent history of main',
+      `read the first-parent history of ${branchRef}`,
       'rev-list',
       '--first-parent',
-      mainSha,
+      branchSha,
       '--'
     )
       .trimEnd()
       .split('\n');
-    if (firstParents[0] !== mainSha) throw new Error(`Remote ${mainRef} must point directly to a commit.`);
-    if (!firstParents.includes(candidateSha)) {
-      if (reader('rev-parse', '--is-shallow-repository').trim() === 'true') {
-        throw new Error(`Could not read complete first-parent history of remote ${mainRef}.`);
+    if (firstParents[0] !== branchSha) throw new Error(`Remote ${branchRef} must point directly to a commit.`);
+    const candidateIndex = firstParents.indexOf(candidateSha);
+    if (hotfix && (fresh || candidateIndex !== -1)) {
+      const sourceIndex = fresh ? 0 : candidateIndex + 1;
+      if (firstParents[sourceIndex] !== sourceSha) {
+        throw new Error(`Remote hotfix candidate ${candidateSha} must follow source ${sourceSha} on ${branchRef}.`);
       }
-      if (snapshot.size === 1) return { status: 'stale', mainSha };
+      if (firstParents.indexOf(hotfix.baseSha) <= sourceIndex) {
+        throw new Error(`Remote hotfix base tag ${hotfix.baseTag} must be on the source's first-parent history.`);
+      }
+      if (fresh) return { status: 'fresh', branchRef, branchSha };
+    }
+    if (candidateIndex === -1) {
+      if (reader('rev-parse', '--is-shallow-repository').trim() === 'true') {
+        throw new Error(`Could not read complete first-parent history of remote ${branchRef}.`);
+      }
+      if (!hasPlannedTags) return { status: 'stale', branchRef, branchSha };
       throw new Error(
-        `Remote release tags exist, but candidate ${candidateSha} is absent from main's first-parent history.`
+        `Remote release tags exist, but candidate ${candidateSha} is absent from the first-parent history of ${branchRef}.`
       );
     }
     for (const [index, ref] of tagRefs.entries()) {
@@ -160,8 +215,65 @@ export const inspectRemoteRelease = (
       if (!sha) throw new Error(`Remote release candidate ${candidateSha} is missing planned tag ${name}.`);
       verifyTag(reader, sha, name, candidateSha, release.images[index]);
     }
-    return { status: 'completed', mainSha };
+    return { status: 'completed', branchRef, branchSha };
   } finally {
     rmSync(objects, { recursive: true, force: true });
   }
+};
+
+export const openPublicationRemote = ({ cwd, remote = 'origin' }: Options) => {
+  const environment: NodeJS.ProcessEnv = { ...process.env, ...localGitEnvironment };
+  const git = gitIn(cwd, environment);
+  const pushUrls = readRemote(
+    git,
+    remote,
+    'read the push destination',
+    'remote',
+    'get-url',
+    '--push',
+    '--all',
+    '--',
+    remote
+  )
+    .replace(/\n$/, '')
+    .split('\n');
+  const [pushUrl] = pushUrls;
+  if (pushUrls.length !== 1 || !pushUrl) {
+    throw new Error(`Git remote ${JSON.stringify(remote)} must have one push destination.`);
+  }
+  const id = randomUUID();
+  const address = `goto-publication-${id}`;
+  const alias = `goto-publication:${id}`;
+  // Pin the resolved URL and use a remote without tracking refspecs or mirror settings.
+  const configIndex = Number(environment.GIT_CONFIG_COUNT ?? '0');
+  const transportEnvironment = {
+    ...environment,
+    GIT_CONFIG_COUNT: String(configIndex + 3),
+    [`GIT_CONFIG_KEY_${configIndex}`]: `url.${pushUrl}.insteadOf`,
+    [`GIT_CONFIG_VALUE_${configIndex}`]: alias,
+    [`GIT_CONFIG_KEY_${configIndex + 1}`]: `remote.${address}.url`,
+    [`GIT_CONFIG_VALUE_${configIndex + 1}`]: alias,
+    [`GIT_CONFIG_KEY_${configIndex + 2}`]: `remote.${address}.pushurl`,
+    [`GIT_CONFIG_VALUE_${configIndex + 2}`]: alias
+  };
+  const withTransportEnvironment = (overrides: NodeJS.ProcessEnv): TransportGit => {
+    const run = gitIn(cwd, { ...transportEnvironment, ...overrides });
+    return (action, ...args) => readRemote(run, remote, action, ...args);
+  };
+  const transportGit = withTransportEnvironment({});
+  return {
+    git,
+    address,
+    remote,
+    pushUrl,
+    transportGit,
+    withTransportEnvironment,
+    inspect: (release: PublicationRelease) =>
+      inspectPublication(release, { cwd, remote, git, address, transportGit, transportEnvironment })
+  };
+};
+
+export const inspectRemoteRelease = (release: PublicationRelease, options: Options) => {
+  const inspection = openPublicationRemote(options).inspect(release);
+  return release.hotfix ? inspection : { status: inspection.status, mainSha: inspection.branchSha };
 };

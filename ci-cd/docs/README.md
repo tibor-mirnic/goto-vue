@@ -4,7 +4,7 @@ Follow a provider-neutral example from checkout through image verification and p
 
 The read-only planner previews which of `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app` need a version bump and produces a JSON plan. [Run the release planner](release-planner.md)
 
-The hotfix versioning rules cover the patch target, sequence, Git tags and image version aliases for the planned workflow. [Hotfix versions](release-planner.md#hotfix-versions)
+The hotfix versioning rules cover the patch target, sequence, Git tags and planned image version aliases. [Hotfix versions](release-planner.md#hotfix-versions)
 
 Prepare a versioned local commit after validation and verify the exact SHA for the image build. [Prepare and verify a release candidate](release-candidate.md)
 
@@ -14,7 +14,7 @@ Build the app images and verify Vite static delivery, Hono and Nuxt SSR together
 
 ## Release pipeline
 
-The release CLI prepares a local candidate and uses the saved preparation JSON to build and verify its images in the registry. Git publication, image version aliases and deployment are planned.
+The release CLI prepares a local candidate and uses the saved preparation JSON to build and verify its images in the registry. The release modules can publish the Git refs after image verification. CLI publication, image version aliases and deployment are planned.
 
 For `@goto/vite-app` at version `1.2.3`, the planner returns `@goto/vite-app-1.2.3` as the Git tag name and writes `@goto/vite-app:v1.2.3` in the release commit body. With `registry.example/team` as the registry namespace, the image command stages `registry.example/team/goto/vite-app:candidate-<sha>`, where `<sha>` is the full candidate commit SHA. The planned version alias is `registry.example/team/goto/vite-app:1.2.3` and will point to the same verified digest.
 
@@ -46,20 +46,27 @@ Install workspace dependencies and tools once for the selected `main` source SHA
 | Plan                            | A read-only JSON plan with app versions, contributing commits, the release commit subject and full message, and ordered Git tags. A `no-release` result completes the run before candidate creation.                                                                                                                                           |
 | Prepare the candidate           | Generate the planned Changesets input, verify the effective release list with `changeset status` and run `changeset version` in the existing release checkout. Verify the planned versions, app changelogs and unchanged lockfile. Commit with the exact release message. The candidate SHA identifies the input to every release image build. |
 | Build, push and verify images   | One image per affected app, built from the exact candidate. Push by digest, save the build receipt, attach a tag tied to the candidate SHA and verify the registry digest. The command returns the complete verified image list after every app succeeds.                                                                                      |
-| Publish Git refs (planned)      | A fast-forward of `main` from the expected source SHA and one annotated version tag per released app. Use the tag names from the plan. Each tag points to the same release commit and records its app’s image repository and verified digest. Publish `main` and all tags in one atomic Git push on a supporting server.                       |
+| Publish Git refs                | One atomic push advances `main` or the selected hotfix branch from the verified source SHA and creates the planned annotated version tags. Each tag points directly to the candidate and records its app’s image repository and verified digest.                                                                                               |
 | Publish image aliases (planned) | Immutable per-app version aliases pointing to the verified digests. This registry step follows Git publication.                                                                                                                                                                                                                                |
 | Deploy to development (planned) | An automatic deployment of the published image references by digest after release completes.                                                                                                                                                                                                                                                   |
 | Promote to production (planned) | A manual promotion of the same published digests.                                                                                                                                                                                                                                                                                              |
 
 In the planned deployments, the API and Nuxt run their images. The Vite image packages the static build from `apps/vite/dist/`. Both environments extract the Vite files from the same verified image digest for CDN delivery. The CDN serves client routes such as `/palette` and sends same-origin API requests to Hono. [Vite deployment and routing](../../README.md#deploy-the-vite-static-build)
 
+## Git publication
+
+The internal publisher uses the single configured push destination for inspection and publication. The Git server must support atomic push and provide direct branch and tag refs. The update requires the branch to point to the original source and all planned version tag refs to be absent. The verified candidate has that source as its sole parent.
+
+Hotfix publication requires the runner’s independent branch binding for the app and patch version. The publisher checks the selected branch, first-parent lineage and base tag against the verified release. Keep the published base and earlier version tags immutable on the server. The atomic push updates only the selected branch and its new version tag.
+
+After each push attempt, the publisher reads the remote refs again. It confirms publication when the candidate is on the selected branch’s first-parent history and every planned tag points directly to that candidate with its verified image digest. This check also lets a retry recognize a completed publication after later commits advance the branch.
+
 ## Failure and retry behavior
 
 - **Install, build, lint, test, planning or candidate preparation returns an error.** Stop before building release images. A Changesets result that differs from the plan stops candidate preparation.
 - **An image build, push or digest check fails.** Retry the image command using the same checkout, preparation JSON, source SHA, registry namespace and receipt directory. The command uses retained receipts to verify existing tags and resume incomplete work. A missing receipt for an existing tag or a conflicting digest blocks verification.
 
-The planned publication and deployment stages have their own retry conditions.
-
-- **`main` advances before publication.** Install and build for the new tip, then run lint and test in parallel. Prepare its candidate only after both checks pass. Replan the full still-unreleased range.
-- **A publication response is interrupted or ambiguous.** Inspect the actual Git refs and registry digests. Resume matching work and report conflicts. If Git publication succeeded and an alias is missing, add the alias from its verified digest.
+- **The selected branch advances before publication.** When the release is absent, replan the full still-unreleased range at the new tip. Install and build for that revision, then run lint and test in parallel before preparing its candidate.
+- **A Git push is rejected or its response is interrupted.** The publisher inspects the remote for the saved attempt. A retry returns the confirmed result for the matching candidate and tags. A partial or conflicting ref set stops publication.
+- **An image version alias is missing in the planned workflow.** Confirm Git publication and create the alias from the verified digest.
 - **A deployment fails.** Retry with the same published version and digest. Production still requires manual promotion.

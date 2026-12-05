@@ -18,6 +18,7 @@ type HotfixLine = ReturnType<typeof readStableReleaseBase> &
   HotfixSelection &
   Pick<HotfixBranchBinding, 'targetVersion'>;
 type SavedHotfixAttempt = HotfixLine & { version: string; candidateSha: string };
+export type HotfixTagEvidence = { name: string; objectSha: string };
 
 export type HotfixSelectionOptions = {
   selection: HotfixSelection;
@@ -106,7 +107,7 @@ const readPublishedHotfixes = (
   });
 
   let previous = { index: baseIndex, sha: baseSha, version: baseVersion };
-  const published = new Map<string, { candidateSha: string; sourceSha: string }>();
+  const published = new Map<string, { candidateSha: string; sourceSha: string; tag: HotfixTagEvidence }>();
   for (const { tag, index, version } of releases.sort((left, right) => left.index - right.index)) {
     const expected = calculateHotfixVersion(baseVersion, previous.index === baseIndex ? undefined : previous.version);
     const { sha, parentSha } = history[index];
@@ -122,7 +123,11 @@ const readPublishedHotfixes = (
     ) {
       throw new Error(`Published hotfix ${tag.name} requires unreleased image impact for the selected app.`);
     }
-    published.set(version, { candidateSha: sha, sourceSha: parentSha });
+    published.set(version, {
+      candidateSha: sha,
+      sourceSha: parentSha,
+      tag: { name: tag.name, objectSha: tag.objectSha }
+    });
     previous = { index, sha, version };
   }
 
@@ -142,7 +147,11 @@ export const inspectHotfixPlan = ({
   activeBranches,
   git = gitIn(cwd),
   savedAttempt
-}: HotfixPlanOptions): { plan: HotfixVersionPlan; app?: AppVersionPlan } => {
+}: HotfixPlanOptions): {
+  plan: HotfixVersionPlan;
+  app?: AppVersionPlan;
+  priorHotfixTags?: readonly HotfixTagEvidence[];
+} => {
   const { baseTag, branchRef, sourceSha } = selection;
   requireSha('source', sourceSha);
   if (!branchRef.startsWith('refs/heads/')) {
@@ -174,13 +183,23 @@ export const inspectHotfixPlan = ({
   const line = { ...base, branchRef, sourceSha, targetVersion };
   const manifestsAt = createManifestReader(git, { requireStableVersion: false });
   const { published, latest } = readPublishedHotfixes(cwd, git, history, tags, line, manifestsAt);
-  const releasePlan = (version: string, candidateSha: string | null): HotfixVersionPlan => ({
-    ...line,
-    status: 'release',
-    version,
-    gitTag: formatReleaseTag(packageName, version),
-    candidateSha
-  });
+  const releasePlan = (version: string, candidateSha: string | null) => {
+    const priorHotfixTags = [];
+    for (const [publishedVersion, { tag }] of published) {
+      if (publishedVersion === version) break;
+      priorHotfixTags.push(tag);
+    }
+    return {
+      plan: {
+        ...line,
+        status: 'release' as const,
+        version,
+        gitTag: formatReleaseTag(packageName, version),
+        candidateSha
+      },
+      priorHotfixTags
+    };
+  };
 
   if (savedAttempt) {
     if ((Object.keys(line) as (keyof HotfixLine)[]).some((key) => savedAttempt[key] !== line[key])) {
@@ -192,7 +211,7 @@ export const inspectHotfixPlan = ({
       if (release.candidateSha !== savedAttempt.candidateSha || release.sourceSha !== sourceSha) {
         throw new Error(`Published hotfix ${savedAttempt.version} conflicts with the saved source or candidate.`);
       }
-      return { plan: releasePlan(savedAttempt.version, savedAttempt.candidateSha) };
+      return releasePlan(savedAttempt.version, savedAttempt.candidateSha);
     }
     if (tip !== sourceSha) {
       throw new Error(`Saved hotfix attempt is stale. ${branchRef} advanced from ${sourceSha} to ${tip}.`);
@@ -217,7 +236,7 @@ export const inspectHotfixPlan = ({
   const version = calculateHotfixVersion(baseVersion, latest.sha === base.baseSha ? undefined : latest.version);
   if (!savedAttempt) {
     return {
-      plan: releasePlan(version, null),
+      ...releasePlan(version, null),
       app: {
         packageName,
         baselineSha: latest.sha,
@@ -238,7 +257,7 @@ export const inspectHotfixPlan = ({
     { sha: savedAttempt.candidateSha, parentSha: sourceSha, packageName, version, previousVersion: latest.version },
     manifestsAt
   );
-  return { plan: releasePlan(version, savedAttempt.candidateSha) };
+  return releasePlan(version, savedAttempt.candidateSha);
 };
 
 export const createHotfixReleasePlan = (options: HotfixPlanOptions) => inspectHotfixPlan(options).plan;

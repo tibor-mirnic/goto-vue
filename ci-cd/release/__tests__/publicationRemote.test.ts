@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { formatReleaseTagAnnotation } from '../evidence.ts';
-import { inspectRemoteRelease } from '../publicationRemote.ts';
+import { inspectRemoteRelease, openPublicationRemote } from '../publicationRemote.ts';
 
 const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 const git = (directory: string, ...args: string[]) =>
@@ -34,6 +34,7 @@ const images = [
 let fixture: string;
 let cwd: string;
 let remote: string;
+let baseSha: string;
 let sourceSha: string;
 let candidateSha: string;
 let tree: string;
@@ -41,7 +42,8 @@ let tree: string;
 const commit = (directory: string, message: string, ...parents: string[]) =>
   git(directory, 'commit-tree', tree, '-m', message, ...parents.flatMap((parent) => ['-p', parent]));
 
-const setMain = (sha: string) => git(remote, 'update-ref', 'refs/heads/main', sha);
+const setBranch = (ref: string, sha: string) => git(remote, 'update-ref', ref, sha);
+const setMain = (sha: string) => setBranch('refs/heads/main', sha);
 const setTag = (index: number, object: string) => git(remote, 'update-ref', `refs/tags/${gitTags[index]}`, object);
 const tag = (index: number, target = candidateSha, annotation = formatReleaseTagAnnotation(images[index])) =>
   git(remote, 'tag', '-a', gitTags[index], '-m', annotation, target);
@@ -51,6 +53,32 @@ const publish = () => {
 };
 
 const inspect = () => inspectRemoteRelease({ sourceSha, candidateSha, gitTags, images }, { cwd });
+
+const branchRef = 'refs/heads/hotfix/sample-1.0.1';
+const baseTag = '@sample/api-1.0.0';
+const hotfixTag = '@sample/api-1.0.1-hotfix.1';
+const nextHotfixTag = '@sample/api-1.0.1-hotfix.2';
+const setUpHotfix = () => {
+  git(remote, 'tag', '-a', baseTag, '-m', formatReleaseTagAnnotation(images[0]), baseSha);
+  const baseTagSha = git(remote, 'rev-parse', `refs/tags/${baseTag}`);
+  setBranch(branchRef, sourceSha);
+  setMain(baseSha);
+  return {
+    baseSha,
+    baseTag,
+    baseTagSha,
+    branchRef,
+    packageName: '@sample/api',
+    baseVersion: '1.0.0',
+    version: '1.0.1-hotfix.1'
+  };
+};
+const makeHotfixTag = () =>
+  git(remote, 'tag', '-a', hotfixTag, '-m', formatReleaseTagAnnotation(images[0]), candidateSha);
+const inspectHotfix = (hotfix: ReturnType<typeof setUpHotfix>) => {
+  const release = { sourceSha, candidateSha, gitTags: [hotfixTag], images: [images[0]], hotfix };
+  return inspectRemoteRelease(release, { cwd });
+};
 
 const localRefs = () => git(cwd, 'show-ref', '--head');
 const remoteRefs = () => git(remote, 'show-ref', '--head');
@@ -62,7 +90,8 @@ beforeEach(() => {
   mkdirSync(cwd);
   git(cwd, 'init', '-q', '-b', 'main');
   tree = git(cwd, 'write-tree');
-  sourceSha = commit(cwd, 'fix: handle empty input');
+  baseSha = commit(cwd, 'chore: release 1 app');
+  sourceSha = commit(cwd, 'fix: handle empty input', baseSha);
   candidateSha = commit(cwd, 'chore: release 2 apps', sourceSha);
   git(cwd, 'update-ref', 'refs/heads/main', sourceSha);
   git(cwd, 'update-ref', 'refs/heads/candidate', candidateSha);
@@ -150,6 +179,55 @@ test('reads the push URL after Git applies its configured rewrite once', () => {
   expect(inspect()).toEqual({ status: 'completed', mainSha: candidateSha });
 });
 
+test('pins one rewritten destination across inspection, push and reconciliation', () => {
+  const other = join(fixture, 'other.git');
+  git(fixture, 'clone', '--bare', '--no-hardlinks', remote, other);
+  git(cwd, 'remote', 'set-url', 'origin', 'example:publication.git');
+  git(cwd, 'config', 'url.../.pushInsteadOf', 'example:');
+  git(cwd, 'config', 'url.../other.git.insteadOf', '../publication.git');
+  git(cwd, 'config', 'url.../other.git.pushInsteadOf', 'goto-publication:');
+  for (const [index, name] of gitTags.entries()) {
+    git(cwd, 'tag', '-a', name, '-m', formatReleaseTagAnnotation(images[index]), candidateSha);
+  }
+  const release = { sourceSha, candidateSha, gitTags, images };
+  const publication = openPublicationRemote({ cwd });
+  const before = localRefs();
+  expect(publication.inspect(release).status).toBe('fresh');
+
+  git(cwd, 'remote', 'set-url', '--push', 'origin', '../other.git');
+  publication.transportGit(
+    'push the release',
+    'push',
+    '--atomic',
+    '--',
+    publication.address,
+    `${candidateSha}:refs/heads/main`,
+    ...gitTags.map((name) => `refs/tags/${name}:refs/tags/${name}`)
+  );
+
+  expect(publication.inspect(release).status).toBe('completed');
+  expect(localRefs()).toBe(before);
+  expect(git(other, 'rev-parse', 'refs/heads/main')).toBe(sourceSha);
+  expect(git(other, 'tag', '--list')).toBe('');
+});
+
+test('pushes without updating tracking refs for the configured remote', () => {
+  const publication = openPublicationRemote({ cwd });
+  const before = localRefs();
+
+  publication.transportGit(
+    'push the release',
+    'push',
+    '--atomic',
+    '--',
+    publication.address,
+    `${candidateSha}:refs/heads/main`
+  );
+
+  expect(localRefs()).toBe(before);
+  expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(candidateSha);
+});
+
 test('rejects a candidate on main with a partial tag set', () => {
   setMain(candidateSha);
   tag(0);
@@ -235,4 +313,94 @@ test('fails closed when the remote has multiple push destinations', () => {
   git(cwd, 'remote', 'set-url', '--add', '--push', 'origin', '../other.git');
 
   expect(inspect).toThrow(/one.*push destination/i);
+});
+
+test('inspects the selected hotfix branch while main is at another commit', () => {
+  const hotfix = setUpHotfix();
+  const before = remoteRefs();
+
+  expect(inspectHotfix(hotfix)).toEqual({ status: 'fresh', branchRef, branchSha: sourceSha });
+  expect(remoteRefs()).toBe(before);
+});
+
+test('recognizes the hotfix after another commit advances the selected branch', () => {
+  const hotfix = setUpHotfix();
+  makeHotfixTag();
+  const branchSha = commit(remote, 'fix: refine the hotfix', candidateSha);
+  setBranch(branchRef, branchSha);
+  git(remote, 'tag', '-a', nextHotfixTag, '-m', formatReleaseTagAnnotation(images[0]), branchSha);
+
+  expect(inspectHotfix(hotfix)).toEqual({ status: 'completed', branchRef, branchSha });
+  expect(git(remote, 'rev-parse', 'refs/heads/main')).toBe(baseSha);
+  expect(git(remote, 'rev-parse', `refs/tags/${baseTag}`)).toBe(hotfix.baseTagSha);
+});
+
+test('requires replanning when the selected hotfix branch advances before publication', () => {
+  const hotfix = setUpHotfix();
+  const branchSha = commit(remote, 'fix: a competing change', sourceSha);
+  setBranch(branchRef, branchSha);
+
+  expect(inspectHotfix(hotfix)).toEqual({ status: 'stale', branchRef, branchSha });
+});
+
+test('rejects a matching candidate and tag published on a competing hotfix branch', () => {
+  const hotfix = setUpHotfix();
+  setBranch('refs/heads/hotfix/competing', candidateSha);
+  makeHotfixTag();
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/candidate.*absent.*first-parent/i);
+});
+
+test('requires the exact verified remote base tag object', () => {
+  const hotfix = setUpHotfix();
+  git(remote, 'tag', '-fa', baseTag, '-m', formatReleaseTagAnnotation(images[1]), baseSha);
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/base tag.*verified/i);
+});
+
+test('requires the remote base tag to be unambiguous', () => {
+  const hotfix = setUpHotfix();
+  git(remote, 'tag', '-a', '@sample/api-v1.0.0', '-m', formatReleaseTagAnnotation(images[0]), baseSha);
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/ambiguous.*base.*tag/i);
+});
+
+test('rejects the verified base when it only appears on a source side parent', () => {
+  const hotfix = setUpHotfix();
+  const other = commit(remote, 'fix: an unrelated first parent');
+  sourceSha = commit(remote, 'merge: incorporate the base', other, baseSha);
+  setBranch(branchRef, sourceSha);
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/base.*first-parent/i);
+});
+
+test('requires the selected hotfix branch to exist', () => {
+  const hotfix = setUpHotfix();
+  git(remote, 'update-ref', '-d', branchRef);
+
+  expect(() => inspectHotfix(hotfix)).toThrow(branchRef);
+});
+
+test('rejects a symbolic hotfix branch that could redirect a push to main', () => {
+  const hotfix = setUpHotfix();
+  setMain(sourceSha);
+  git(remote, 'symbolic-ref', branchRef, 'refs/heads/main');
+
+  expect(() => inspectHotfix(hotfix)).toThrow(/must be a direct ref/i);
+});
+
+test('requires the exact verified prior hotfix tag object before the next publication', () => {
+  const hotfix = { ...setUpHotfix(), version: '1.0.1-hotfix.2' };
+  git(remote, 'tag', '-a', hotfixTag, '-m', formatReleaseTagAnnotation(images[0]), sourceSha);
+  const priorHotfixTags = [{ name: hotfixTag, objectSha: git(remote, 'rev-parse', `refs/tags/${hotfixTag}`) }];
+  const release = { sourceSha, candidateSha, gitTags: [nextHotfixTag], images: [images[0]], hotfix, priorHotfixTags };
+  const inspectNext = () => inspectRemoteRelease(release, { cwd });
+  expect(inspectNext()).toEqual({ status: 'fresh', branchRef, branchSha: sourceSha });
+
+  git(remote, 'tag', '-fa', hotfixTag, '-m', formatReleaseTagAnnotation(images[1]), sourceSha);
+  expect(inspectNext).toThrow(/prior hotfix tag.*verified/i);
+
+  git(remote, 'tag', '-d', hotfixTag);
+  expect(inspectNext).toThrow(/prior hotfix tag.*verified/i);
+  expect(() => inspectRemoteRelease({ ...release, priorHotfixTags: [] }, { cwd })).toThrow(/prior hotfix tags/i);
 });
