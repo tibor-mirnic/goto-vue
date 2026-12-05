@@ -37,7 +37,7 @@ The frozen install supplies the workspace dependencies, `vp` and `vpx`, the Chan
 
 ## Validate the source
 
-Build the workspace once to generate the package exports, then run the Vue type checks. Run formatting, lint and native TypeScript checks in parallel with the root unit tests, including the CI/CD tests. Both checks must pass before preparation. The pipeline example uses root pnpm scripts for these jobs. The commands below also work with the pinned reproduction revision. [CI/CD pipeline example](pipeline-example.md)
+Build the workspace once to generate the package exports, then run the Vue type checks. Run formatting, lint and native TypeScript checks in parallel with the root unit tests. Both checks must pass before preparation. The pipeline example uses root pnpm scripts for these jobs. [CI/CD pipeline example](pipeline-example.md)
 
 ```sh
 pnpm exec vp run -r build
@@ -65,18 +65,6 @@ release() {
   fi
   pnpm exec vpx --silent ci-cd/release.ts "$@"
 }
-```
-
-### Save evidence for a disposable reproduction
-
-For a disposable reproduction, use a remote initialized from a full source clone with its tags. Source `b5795b687dfee06a887c3f40d5c4b5039d896659` and the original onboarding SHA plan version `0.1.0` for `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app`. Record the exit status and logs for the single install, workspace build and both parallel checks for that source. Save the read-only plan and refs before preparation.
-
-This reproduction runs the CLI from the pinned source checkout, so its plan and preparation JSON use the historical Git tag names, such as `@goto/vite-app-v0.1.0`.
-
-```sh
-release > "$handoff_dir/plan.json"
-git for-each-ref --format='%(objectname) %(refname)' refs/tags > "$handoff_dir/local-tags.before"
-git ls-remote --sort=refname --refs origin refs/heads/main 'refs/tags/*' > "$handoff_dir/remote-refs.before"
 ```
 
 ### Run preparation
@@ -130,91 +118,3 @@ On failure, preparation removes its generated Changesets input and restores its 
 ## Use the saved handoff
 
 For a release run, pass the saved preparation JSON and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Pass both saved JSON files to `ci-cd:release:publish` from that same checkout. Keep the saved results and build receipts across retries. For a hotfix, pass the selected branch and protected attempt context to both commands. [Commands and runner prerequisites](pipeline-example.md)
-
-## Check the handoff in the disposable reproduction
-
-Pass the image build’s selected revision to `check_candidate`. It must match the returned SHA and the clean checkout at `preparationDir`. The commit’s sole parent must be the validated source. A failing check stops the build.
-
-```sh
-check_candidate() {
-  expected_sha=$(candidate_field candidateSha) || return 1
-  if [ "$1" != "$expected_sha" ]; then
-    echo 'Image source must be the returned candidate SHA' >&2
-    return 1
-  fi
-  preparation_dir=$(candidate_field preparationDir) || return 1
-  candidate_source=$(candidate_field sourceSha) || return 1
-  current_dir=$(pwd -P) || return 1
-  current_head=$(git rev-parse --verify 'HEAD^{commit}') || return 1
-  candidate_parents=$(git rev-list --parents -n 1 "$1") || return 1
-  checkout_status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || return 1
-  test "$current_dir" = "$preparation_dir" &&
-    test "$candidate_source" = "$source_sha" &&
-    test "$current_head" = "$1" &&
-    test "$candidate_parents" = "$1 $source_sha" &&
-    test -z "$checkout_status"
-}
-
-image_sha=$(candidate_field candidateSha)
-check_candidate "$image_sha"
-```
-
-To inspect the image build context in the disposable reproduction, archive the full repository tree at `image_sha`. This includes the versioned manifests and excludes ignored output left by source validation. The image stage uses the extracted repository root as the Docker context and selects `<directory>/Dockerfile` for each returned app. [App Dockerfiles and local image builds](local-stack.md)
-
-```sh
-git archive --format=tar --output="$handoff_dir/context.tar" "$image_sha"
-mkdir "$handoff_dir/context"
-tar -xf "$handoff_dir/context.tar" -C "$handoff_dir/context"
-```
-
-## Verify the disposable reproduction
-
-Use the source commit as the wrong image revision. The check must report `Image source must be the returned candidate SHA`. Repeat with the returned SHA, then compare the candidate commit, versions and refs with the saved plan and snapshots. Review the printed changelog entries against the contributing subjects in `plan.json`.
-
-```sh
-if check_candidate "$source_sha"; then
-  echo 'The check accepted the wrong image source' >&2
-  exit 1
-fi
-check_candidate "$image_sha"
-
-node --input-type=module - "$handoff_dir/plan.json" "$handoff_dir/candidate.json" <<'NODE'
-import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-
-const [plan, candidate] = process.argv.slice(2).map((path) => JSON.parse(readFileSync(path, 'utf8')));
-const { candidateSha, sourceSha } = candidate;
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
-assert.equal(plan.sourceSha, sourceSha);
-const commit = git('cat-file', 'commit', candidateSha);
-assert.equal(commit.slice(commit.indexOf('\n\n') + 2), `${plan.releaseCommitMessage}\n`);
-assert.equal(git('show', '-s', '--format=%s', candidateSha).trimEnd(), plan.releaseCommitSubject);
-assert.equal(candidate.releaseCommitSubject, plan.releaseCommitSubject);
-assert.equal(candidate.releaseCommitMessage, plan.releaseCommitMessage);
-assert.deepEqual(candidate.gitTags, plan.gitTags);
-git('diff', '--quiet', sourceSha, candidateSha, '--', 'pnpm-lock.yaml');
-
-const expectedApps = plan.apps.filter((app) => app.proposedVersion !== null);
-assert.deepEqual(
-  candidate.apps.map(({ packageName, version }) => [packageName, version]),
-  expectedApps.map(({ packageName, proposedVersion }) => [packageName, proposedVersion])
-);
-for (const { packageName, directory, version } of candidate.apps) {
-  const manifest = `${directory}/package.json`;
-  assert.equal(JSON.parse(git('show', `${sourceSha}:${manifest}`)).name, packageName);
-  const versioned = JSON.parse(git('show', `${candidateSha}:${manifest}`));
-  assert.equal(versioned.name, packageName);
-  assert.equal(versioned.version, version);
-  const changelog = git('show', `${candidateSha}:${directory}/CHANGELOG.md`);
-  const [, releaseNotes] = changelog.split(/^## /m);
-  assert.equal(releaseNotes?.split('\n')[0], version);
-  console.log(`${packageName}\n## ${releaseNotes.trimEnd()}`);
-}
-NODE
-
-git for-each-ref --format='%(objectname) %(refname)' refs/tags > "$handoff_dir/local-tags.after"
-git ls-remote --sort=refname --refs origin refs/heads/main 'refs/tags/*' > "$handoff_dir/remote-refs.after"
-cmp "$handoff_dir/local-tags.before" "$handoff_dir/local-tags.after"
-cmp "$handoff_dir/remote-refs.before" "$handoff_dir/remote-refs.after"
-```

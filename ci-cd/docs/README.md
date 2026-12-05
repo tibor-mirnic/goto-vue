@@ -8,8 +8,6 @@ The hotfix versioning rules cover the patch target, sequence, Git tags and image
 
 Prepare a versioned local commit after validation and verify the exact SHA for the image build. [Prepare and verify a release candidate](release-candidate.md)
 
-Exercise the candidate handoff, registry retries and digest-based delivery with a disposable local registry. [Run the release rehearsal](release-rehearsal.md)
-
 Build the app images and verify Vite static delivery, Hono and Nuxt SSR together on your machine. [Run the local Compose stack](local-stack.md)
 
 ## Release pipeline
@@ -65,6 +63,18 @@ The publication command uses the single configured push destination for `origin`
 Hotfix publication requires the runner’s protected attempt context, with the pinned base tag object, expected candidate SHA and independent branch binding for the app and patch version. The publisher checks the selected branch, first-parent lineage and base tag against the verified release. Keep the published base and earlier version tags immutable on the server. The atomic push updates only the selected branch and its new version tag. [Explicit hotfix release](pipeline-example.md#explicit-hotfix-release)
 
 After each push attempt, the publisher reads the remote refs again. It confirms publication when the candidate is on the selected branch’s first-parent history and every planned tag points directly to that candidate with its verified image digest. This check also lets a retry recognize a completed publication after later commits advance the branch.
+
+### Trace a published release
+
+With the app tag available locally, read its candidate commit and `Image:` annotation from the full tag ref.
+
+```sh
+tag_ref=refs/tags/@goto/vite-app-1.2.3
+git rev-parse --verify "${tag_ref}^{commit}"
+git cat-file tag "$tag_ref"
+```
+
+Find the protected publication with `status: completed` and a `candidateSha` matching that commit. Find the app in `images[]` by its exact `gitTag` and match its `repository@digest` to the annotation's `Image:` line. Use the saved publication to check the running image or delivered Vite files. [Development verification and production promotion](pipeline-example.md#development-verification-and-production-promotion)
 
 ## Image version aliases
 

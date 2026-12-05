@@ -224,7 +224,10 @@ assert(
   registry && /^127\.0\.0\.1:\d{1,5}$/.test(registry) && builder && evidenceDir,
   'Use --registry 127.0.0.1:<port> --builder <name> --evidence-dir <empty directory>.'
 );
-assert(['images', 'stable', 'hotfix'].includes(scenario), 'Use --scenario images, stable or hotfix.');
+assert(
+  ['images', 'stable', 'hotfix', 'delivery'].includes(scenario),
+  'Use --scenario images, stable, hotfix or delivery.'
+);
 const evidence = realpathSync(evidenceDir);
 assert.deepEqual(readdirSync(evidence), [], 'The evidence directory must be empty.');
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'goto-release-rehearsal-')));
@@ -232,9 +235,9 @@ try {
   if (scenario === 'stable') {
     const { rehearseStable } = await import('./stable.ts');
     await rehearseStable(registry, builder, evidence, fixture);
-  } else if (scenario === 'hotfix') {
+  } else if (scenario === 'hotfix' || scenario === 'delivery') {
     const { rehearseHotfix } = await import('./hotfix.ts');
-    await rehearseHotfix(registry, builder, evidence, fixture);
+    await rehearseHotfix(registry, builder, evidence, fixture, scenario === 'delivery');
   } else {
     await rehearse(registry, builder, evidence, fixture);
   }

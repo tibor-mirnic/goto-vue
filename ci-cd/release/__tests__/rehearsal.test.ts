@@ -8,7 +8,7 @@ import { expect, test } from 'vite-plus/test';
 
 const entry = fileURLToPath(new URL('./rehearsal/run.ts', import.meta.url));
 
-test.each(['images', 'stable', 'hotfix'])(
+test.each(['images', 'stable', 'hotfix', 'delivery'])(
   'the %s rehearsal rejects a non-loopback registry before writing evidence',
   (scenario) => {
     const evidence = mkdtempSync(join(tmpdir(), 'goto-release-rehearsal-test-'));

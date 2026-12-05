@@ -5,7 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 
 type Docker = (...args: string[]) => string;
 
-const waitFor = async (docker: Docker, container: string, url: string) => {
+export const waitFor = async (docker: Docker, container: string, url: string) => {
   const request = [
     'const response = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) });',
     'if (!response.ok) throw new Error(`HTTP ${response.status}`);',

@@ -176,14 +176,6 @@ if http_status "$distribution/palette" >/dev/null || http_status "$nuxt/palette-
 fi
 ```
 
-After a clean-stack run, verify the workspace and the focused CI/CD suite using the host Node.js and pnpm versions required by the project. [Workspace setup](../../README.md#first-checkout)
-
-```bash
-pnpm install --frozen-lockfile
-pnpm exec vp run ready
-pnpm run ci-cd:release:test
-```
-
 ## Run published Hono and Nuxt images
 
 Use a distinct Compose project and env file for each disposable target. Run Compose when `jq` prints a Hono or Nuxt image reference from the completed `published-release.json`. Skip this deployment for a no-release result or a Vite-only publication. [Publication output](pipeline-example.md)

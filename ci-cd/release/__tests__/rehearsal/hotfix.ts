@@ -42,7 +42,13 @@ const message = (apps: Candidate['apps']) =>
     .map(({ packageName, version }) => `${packageName}:v${version}`)
     .join('\n')}`;
 
-export const rehearseHotfix = async (registry: string, builder: string, evidence: string, fixture: string) => {
+export const rehearseHotfix = async (
+  registry: string,
+  builder: string,
+  evidence: string,
+  fixture: string,
+  delivery = false
+) => {
   const remote = join(fixture, 'hotfix-remote.git');
   const checkout = join(fixture, 'hotfix-checkout');
   const contender = join(fixture, 'hotfix-contender');
@@ -348,6 +354,11 @@ export const rehearseHotfix = async (registry: string, builder: string, evidence
   });
   assert.deepEqual(refs(), interrupted);
   const resumed = await confirm('hotfix-1', retry, branchRef, first, firstImages);
+  if (delivery) {
+    const { rehearseDelivery } = await import('./delivery.ts');
+    await rehearseDelivery(file('hotfix-base-publish.stdout'), file('hotfix-1-retry.stdout'), evidence, fixture);
+    return;
+  }
   verifyHtml('hotfix-1', resumed.images[0].versionAlias, false);
 
   git(checkout, 'switch', '--quiet', branchName(branchRef));
