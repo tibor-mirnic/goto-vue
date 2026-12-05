@@ -1,0 +1,238 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
+
+import { formatReleaseTagAnnotation } from '../evidence.ts';
+import { inspectRemoteRelease } from '../publicationRemote.ts';
+
+const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+const git = (directory: string, ...args: string[]) =>
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'user.name=Release Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      '-c',
+      'tag.gpgsign=false',
+      ...args
+    ],
+    { cwd: directory, encoding: 'utf8', env: gitEnvironment, stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+
+const gitTags = ['@sample/api-1.0.0', '@sample/web-1.0.0'];
+const images = [
+  { repository: 'registry.example.test/team/api', digest: `sha256:${'a'.repeat(64)}` },
+  { repository: '[2001:db8::1]:5443/team/web', digest: `sha256:${'b'.repeat(64)}` }
+];
+let fixture: string;
+let cwd: string;
+let remote: string;
+let sourceSha: string;
+let candidateSha: string;
+let tree: string;
+
+const commit = (directory: string, message: string, ...parents: string[]) =>
+  git(directory, 'commit-tree', tree, '-m', message, ...parents.flatMap((parent) => ['-p', parent]));
+
+const setMain = (sha: string) => git(remote, 'update-ref', 'refs/heads/main', sha);
+const setTag = (index: number, object: string) => git(remote, 'update-ref', `refs/tags/${gitTags[index]}`, object);
+const tag = (index: number, target = candidateSha, annotation = formatReleaseTagAnnotation(images[index])) =>
+  git(remote, 'tag', '-a', gitTags[index], '-m', annotation, target);
+const publish = () => {
+  setMain(candidateSha);
+  gitTags.forEach((_, index) => tag(index));
+};
+
+const inspect = () => inspectRemoteRelease({ sourceSha, candidateSha, gitTags, images }, { cwd });
+
+const localRefs = () => git(cwd, 'show-ref', '--head');
+const remoteRefs = () => git(remote, 'show-ref', '--head');
+
+beforeEach(() => {
+  fixture = mkdtempSync(join(tmpdir(), 'publication-remote-'));
+  cwd = join(fixture, 'checkout');
+  remote = join(fixture, 'publication.git');
+  mkdirSync(cwd);
+  git(cwd, 'init', '-q', '-b', 'main');
+  tree = git(cwd, 'write-tree');
+  sourceSha = commit(cwd, 'fix: handle empty input');
+  candidateSha = commit(cwd, 'chore: release 2 apps', sourceSha);
+  git(cwd, 'update-ref', 'refs/heads/main', sourceSha);
+  git(cwd, 'update-ref', 'refs/heads/candidate', candidateSha);
+  git(fixture, 'clone', '--bare', '--no-hardlinks', cwd, remote);
+  git(remote, 'update-ref', '-d', 'refs/heads/candidate');
+  git(cwd, 'remote', 'add', 'origin', '../publication.git');
+  git(cwd, 'update-ref', 'refs/remotes/origin/main', sourceSha);
+  git(cwd, 'switch', '-q', '--detach', candidateSha);
+});
+
+afterEach(() => rmSync(fixture, { recursive: true, force: true }));
+
+test('recognizes a fresh publication from the remote and ignores conflicting local refs', () => {
+  git(cwd, 'update-ref', 'refs/remotes/origin/main', candidateSha);
+  git(cwd, 'update-ref', `refs/tags/${gitTags[0]}`, sourceSha);
+  const previousLocal = localRefs();
+  const previousRemote = remoteRefs();
+
+  expect(inspect()).toEqual({ status: 'fresh', mainSha: sourceSha });
+  expect(localRefs()).toBe(previousLocal);
+  expect(remoteRefs()).toBe(previousRemote);
+});
+
+test('ignores unrelated refs with a matching suffix', () => {
+  git(remote, 'update-ref', 'refs/tags/other/refs/heads/main', sourceSha);
+  git(remote, 'update-ref', `refs/tags/other/refs/tags/${gitTags[0]}`, sourceSha);
+
+  expect(inspect()).toEqual({ status: 'fresh', mainSha: sourceSha });
+});
+
+test('recognizes a completed publication after a user commit on main with no checkout or ref updates', () => {
+  publish();
+  const config = join(cwd, '.git/config');
+  const previousConfig = readFileSync(config, 'utf8');
+  const previousObjects = git(cwd, 'count-objects', '-v');
+  expect(inspect()).toEqual({ status: 'completed', mainSha: candidateSha });
+
+  const mainSha = commit(remote, 'fix: adjust the example', candidateSha);
+  setMain(mainSha);
+  const previousLocal = localRefs();
+  const previousRemote = remoteRefs();
+
+  expect(inspect()).toEqual({ status: 'completed', mainSha });
+  expect(localRefs()).toBe(previousLocal);
+  expect(git(cwd, 'status', '--porcelain')).toBe('');
+  expect(existsSync(join(cwd, '.git/FETCH_HEAD'))).toBe(false);
+  expect(readFileSync(config, 'utf8')).toBe(previousConfig);
+  expect(git(cwd, 'count-objects', '-v')).toBe(previousObjects);
+  expect(remoteRefs()).toBe(previousRemote);
+});
+
+test('requires replanning when main changes before publication', () => {
+  const mainSha = commit(remote, 'fix: a competing change', sourceSha);
+  setMain(mainSha);
+  expect(inspect()).toEqual({ status: 'stale', mainSha });
+});
+
+test('does not classify truncated first-parent history as stale', () => {
+  const nextSha = commit(remote, 'fix: adjust the example', candidateSha);
+  const mainSha = commit(remote, 'fix: handle another case', nextSha);
+  setMain(mainSha);
+  const shallow = join(fixture, 'shallow.git');
+  git(fixture, 'clone', '--bare', '--depth=1', `file://${remote}`, shallow);
+  git(cwd, 'remote', 'set-url', '--push', 'origin', '../shallow.git');
+
+  expect(inspect).toThrow(/publication objects|first-parent/i);
+});
+
+test('inspects the publication destination when its push URL differs from its fetch URL', () => {
+  const fetchOnly = join(fixture, 'fetch.git');
+  git(fixture, 'clone', '--bare', '--no-hardlinks', remote, fetchOnly);
+  git(cwd, 'remote', 'set-url', 'origin', '../fetch.git');
+  git(cwd, 'remote', 'set-url', '--push', 'origin', '../publication.git');
+  publish();
+
+  expect(inspect()).toEqual({ status: 'completed', mainSha: candidateSha });
+});
+
+test('reads the push URL after Git applies its configured rewrite once', () => {
+  git(cwd, 'remote', 'set-url', 'origin', 'example:publication.git');
+  git(cwd, 'config', 'url.../.pushInsteadOf', 'example:');
+  git(cwd, 'config', 'url.../other.git.insteadOf', '../publication.git');
+  publish();
+
+  expect(inspect()).toEqual({ status: 'completed', mainSha: candidateSha });
+});
+
+test('rejects a candidate on main with a partial tag set', () => {
+  setMain(candidateSha);
+  tag(0);
+
+  expect(inspect).toThrow(/missing.*@sample\/web-1\.0\.0/i);
+});
+
+test('rejects a candidate on main with no planned tags', () => {
+  setMain(candidateSha);
+
+  expect(inspect).toThrow(/missing.*@sample\/api-1\.0\.0/i);
+});
+
+test('rejects planned tags when the candidate is only reachable through a merge side parent', () => {
+  publish();
+  const other = commit(remote, 'fix: a competing change', sourceSha);
+  const merge = commit(remote, 'merge: incorporate the candidate', other, candidateSha);
+  setMain(merge);
+
+  expect(inspect).toThrow(/first-parent/i);
+});
+
+test('rejects a lightweight tag in a completed-looking publication', () => {
+  setMain(candidateSha);
+  tag(0);
+  setTag(1, candidateSha);
+
+  expect(inspect).toThrow(/@sample\/web-1\.0\.0.*annotated/i);
+});
+
+test('rejects an annotated tag that targets a different commit', () => {
+  setMain(candidateSha);
+  tag(0);
+  tag(1, sourceSha);
+
+  expect(inspect).toThrow(/@sample\/web-1\.0\.0.*directly/i);
+});
+
+test('rejects an annotated tag whose embedded name differs from the ref', () => {
+  setMain(candidateSha);
+  tag(0);
+  git(remote, 'tag', '-a', 'other', '-m', formatReleaseTagAnnotation(images[1]), candidateSha);
+  setTag(1, git(remote, 'rev-parse', 'refs/tags/other'));
+
+  expect(inspect).toThrow(/@sample\/web-1\.0\.0.*name/i);
+});
+
+test('rejects a nested annotated tag even when it peels to the candidate commit', () => {
+  setMain(candidateSha);
+  tag(0);
+  tag(1, `refs/tags/${gitTags[0]}`);
+
+  expect(inspect).toThrow(/@sample\/web-1\.0\.0.*directly/i);
+});
+
+test.each([
+  { ...images[1], digest: images[0].digest },
+  { ...images[1], repository: images[0].repository }
+])('rejects a tag carrying a mismatched image $repository@$digest', (image) => {
+  setMain(candidateSha);
+  tag(0);
+  tag(1, candidateSha, formatReleaseTagAnnotation(image));
+
+  expect(inspect).toThrow(/@sample\/web-1\.0\.0.*image/i);
+});
+
+test('fails closed when the main ref is absent', () => {
+  git(remote, 'update-ref', '-d', 'refs/heads/main');
+
+  expect(inspect).toThrow(/refs\/heads\/main/i);
+});
+
+test('fails closed when the ref lookup cannot read the publication destination', () => {
+  const missing = '../missing=private-value.git';
+  git(cwd, 'remote', 'set-url', '--push', 'origin', missing);
+
+  expect(inspect).toThrow(/read.*origin/i);
+  expect(inspect).not.toThrow(/private-value/);
+});
+
+test('fails closed when the remote has multiple push destinations', () => {
+  git(cwd, 'remote', 'set-url', '--add', '--push', 'origin', '../publication.git');
+  git(cwd, 'remote', 'set-url', '--add', '--push', 'origin', '../other.git');
+
+  expect(inspect).toThrow(/one.*push destination/i);
+});
