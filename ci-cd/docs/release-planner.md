@@ -84,7 +84,12 @@ The direct command writes one JSON object to stdout and exits `0` for either out
 
 ## Hotfix versions
 
-The internal release APIs can plan and prepare an explicit hotfix, stage and verify its candidate image, publish its Git refs atomically and add its image version alias. Hotfix CLI integration is planned.
+The release CLI supports an explicit hotfix from planning through Git publication and image version alias verification. For a read-only preview, use the selected source and branch with the runner’s protected preparation context. [Trusted context and job eligibility](pipeline-example.md#explicit-hotfix-release)
+
+```sh
+pnpm exec vpx --silent ci-cd/release.ts --source-sha "$source_sha" \
+  --source-ref "$source_ref" --hotfix-context "$hotfix_context"
+```
 
 A hotfix uses the next patch version after its published stable base and adds a one-based `-hotfix.N` suffix. Successive published fixes for the same app and target patch increment `N`. The following example shows how the manifest version appears in both the Git tag and the image version alias.
 
@@ -94,15 +99,15 @@ A hotfix uses the next patch version after its published stable base and adds a 
 | First hotfix          | `1.4.3-hotfix.1` | `@goto/vite-app-1.4.3-hotfix.1` | `registry.example/team/goto/vite-app:1.4.3-hotfix.1` |
 | Second hotfix         | `1.4.3-hotfix.2` | `@goto/vite-app-1.4.3-hotfix.2` | `registry.example/team/goto/vite-app:1.4.3-hotfix.2` |
 
-The internal planner takes one app's published stable tag, a full `refs/heads/` branch ref and the source SHA. The trusted runner supplies the active branch bindings independently of the request, with one branch per app and target patch. It also supplies a full checkout whose branch and release tag refs represent the published state. For a fresh plan, the selected source SHA must equal that branch tip. The separate maintenance branch can use any valid name. The returned plan records the app, target patch, selected branch and source SHA, plus both the base tag object and release commit SHAs.
+The planner takes one app's published stable tag and pinned annotated tag object SHA, a full `refs/heads/` branch ref and the source SHA. The trusted runner supplies the active branch bindings independently of the request, with one branch per app and target patch. It also supplies a full checkout whose branch and release tag refs represent the published state. For a fresh plan, the selected source SHA must equal that branch tip. The separate maintenance branch can use any valid name. The returned plan records the app, target patch, selected branch and source SHA, plus both the base tag object and release commit SHAs.
 
 The planner starts at `.1` and walks published releases for the selected app and target patch in first-parent order after the stable base. The counters must form a consecutive numeric sequence. Each counter requires a direct annotated tag bearing the image reference, a single-parent release commit with the exact app and version, and only the allowed manifest and changelog changes. An off-line tag, missing tag, or conflict in that evidence blocks allocation.
 
 The source manifest must carry the last verified version, or the stable base version before the first hotfix. A fresh plan returns `release` with the next `version` and `gitTag` when the selected app has unreleased image impact. The same image-impact rules apply as for stable planning. At the base, at an already published candidate, or after changes without selected-app image impact, the plan returns `no-release`.
 
-A saved attempt carries the verified app, stable base tag and object IDs, patch target, branch, source SHA, version and candidate SHA. Keep that record and the candidate Git object. The internal planner reuses the original version for a verified unpublished candidate while the published branch still points at its source. It also returns the same candidate and version when the matching tag and candidate are on the selected branch, including after later commits. An advanced branch without that publication or conflicting published evidence requires a fresh plan or resolution of the conflict.
+A saved attempt retains the protected context, selected source and branch, exact candidate Git object and preparation result. Handoff verification reconstructs the selection from the protected inputs and Git. It reuses the original version for a verified unpublished candidate while the branch still points at its source. It also verifies the same candidate and version when the matching tag and candidate are on the selected branch, including after later commits. An advanced branch without that publication or conflicting published evidence requires a fresh plan or resolution of the conflict.
 
-Preparation verifies the plan against the trusted selection and active branch bindings. Changesets updates the selected app's manifest and changelog, and preparation leaves the one-parent candidate at detached `HEAD` with the selected branch still at the source. Save the `hotfix` record alongside the candidate. Supply the expected record and active branch bindings from trusted runner state when reading the preparation and image results. The image and publication-input stages verify the record against Git and bind the same record to the candidate staging tag and its verified digest.
+Preparation verifies the plan against the trusted selection and active branch bindings. Changesets updates the selected app's manifest and changelog, and preparation leaves the one-parent candidate at detached `HEAD` with the selected branch still at the source. The image and publication commands verify the hotfix record against the protected attempt context and Git, and bind the record to the candidate staging tag and its verified digest. [Save the protected attempt context](pipeline-example.md#explicit-hotfix-release)
 
 Planning reads the trusted snapshot and assigns a version. Publication rechecks the trusted branch binding and the server's branch and tag refs. The selected branch advance and creation of the annotated version tag happen in one atomic push. A competing branch that loses the version tag race keeps its original tip. The image alias uses the verified digest after Git publication is confirmed. [Git publication](README.md#git-publication) · [Image version aliases](README.md#image-version-aliases)
 

@@ -13,6 +13,7 @@
     "ci-cd:plan:execute": "vpx --silent ci-cd/release.ts",
     "ci-cd:release": "vpx --silent ci-cd/release.ts --prepare",
     "ci-cd:release:images": "vpx --silent ci-cd/release.ts --images",
+    "ci-cd:release:publish": "vpx --silent ci-cd/release.ts --publish",
     "ci-cd:release:rehearse": "vpx --silent ci-cd/release/__tests__/rehearsal/run.ts",
     "ci-cd:release:test": "vp test run ci-cd/",
     "dev": "vp run @goto/vite-app#dev",

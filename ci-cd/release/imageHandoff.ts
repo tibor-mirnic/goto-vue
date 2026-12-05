@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkCandidateWorktree } from './candidateTree.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
+import { type TrustedHotfixContext, inspectTrustedHotfix } from './hotfixContext.ts';
 import {
   type HotfixSelectionOptions,
   type HotfixTagEvidence,
@@ -18,7 +19,9 @@ type Options = {
   cwd: string;
   sourceSha: string;
   registryNamespace?: string;
-  hotfix?: { expected: HotfixVersionPlan; activeBranches: HotfixSelectionOptions['activeBranches'] };
+  hotfix?:
+    | TrustedHotfixContext
+    | { expected: HotfixVersionPlan; activeBranches: HotfixSelectionOptions['activeBranches'] };
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -107,16 +110,26 @@ const verifyHotfixSelection = (
     return {};
   }
 
-  const { expected, activeBranches } = hotfix;
-  if (
-    !isDeepStrictEqual(input.hotfix, expected) ||
-    input.status !== expected.status ||
-    sourceSha !== expected.sourceSha ||
-    (expected.status === 'release' &&
-      (typeof expected.candidateSha !== 'string' || input.candidateSha !== expected.candidateSha))
-  ) {
-    throw new Error('The preparation result must match the independently trusted hotfix selection and candidate.');
+  const checkExpected = (expected: HotfixVersionPlan) => {
+    if (
+      !isDeepStrictEqual(input.hotfix, expected) ||
+      input.status !== expected.status ||
+      sourceSha !== expected.sourceSha ||
+      (expected.status === 'release' &&
+        (typeof expected.candidateSha !== 'string' || input.candidateSha !== expected.candidateSha))
+    ) {
+      throw new Error('The preparation result must match the independently trusted hotfix selection and candidate.');
+    }
+  };
+
+  if ('selection' in hotfix) {
+    const { plan, priorHotfixTags } = inspectTrustedHotfix(cwd, hotfix, git);
+    checkExpected(plan);
+    return { hotfix: plan, ...(priorHotfixTags?.length && { priorHotfixTags }) };
   }
+
+  const { expected, activeBranches } = hotfix;
+  checkExpected(expected);
 
   const { baseTag, branchRef } = expected;
   const { plan: verified, priorHotfixTags } = inspectHotfixPlan({

@@ -1,6 +1,6 @@
 # Prepare a release candidate
 
-Prepare the candidate in the same CI checkout after its workspace build and both parallel lint and test checks pass. This step produces a local commit and the JSON input to `ci-cd:release:images`. [Release pipeline](README.md)
+Prepare the candidate in the same CI checkout after its workspace build and both parallel lint and test checks pass. This step produces a local commit and the preparation JSON used by the image and publication commands. [Release pipeline](README.md)
 
 ## Select and install the source
 
@@ -114,17 +114,22 @@ On preparation failure, stop before image builds and keep stderr for diagnosis. 
 
 ### Prepare an explicit hotfix
 
-The release modules accept a hotfix plan alongside the runner’s trusted base tag, full branch ref, source SHA and active branch bindings. The checkout can be attached to the selected maintenance branch or detached at its tip. Preparation checks the plan against the verified release line and checks the local branch tip and pinned base tag object before writing release files. An ordinary branch push or pull request remains ineligible for this path without an explicit runner selection. [Hotfix planning](release-planner.md)
+For an authorized push to a selected maintenance branch, pass the trusted full branch ref and source SHA and the protected hotfix context to the preparation command. The checkout can be attached to the selected maintenance branch or detached at its tip. Preparation checks the plan against the verified release line and checks the local branch tip and pinned base tag object before writing release files. The runner checks the approved selection against the trusted push event. [Trusted context and job eligibility](pipeline-example.md#explicit-hotfix-release)
+
+```sh
+pnpm --silent run ci-cd:release --source-sha "$source_sha" \
+  --source-ref "$source_ref" --hotfix-context "$hotfix_context" > "$release_dir/preparation.json"
+```
 
 The same installed Changesets CLI checks the single-app patch plan and adds the allocated suffix using calculated snapshot versioning. Preparation sets the pinned source as the Changesets comparison point and enables calculated versions in the local config for the duration of the relevant command. It restores the original config bytes afterward. The candidate verification checks the exact app manifest version and changelog entry, preserves earlier changelog history, and verifies the lockfile and all other paths.
 
-The resulting one-parent candidate is checked out with detached `HEAD`. The selected local branch stays at the validated source. The preparation result carries a `hotfix` record with the verified app, base tag and object IDs, branch, source, allocated version, Git tag and candidate SHA. Keep that selection and the independently trusted candidate identity for image and publication-input verification. A verified no-release result carries the hotfix selection and has no candidate.
+The resulting one-parent candidate is checked out with detached `HEAD`. The selected local branch stays at the validated source. The preparation result carries a `hotfix` record with the verified app, base tag and object IDs, branch, source, allocated version, Git tag and candidate SHA. After successful preparation, read the candidate SHA directly from Git and preserve it alongside the original protected context for image and publication verification. A verified no-release result carries the hotfix selection and has no candidate. [Record the hotfix attempt](pipeline-example.md#explicit-hotfix-release)
 
-On failure, preparation removes its generated Changesets input and restores its temporary config when the file still matches the override it wrote. Inspect and restore any partial versioning output before retrying. The ordinary `--prepare` example above still runs for `main`. Hotfix preparation and handoff verification are available through the release modules pending CLI wiring.
+On failure, preparation removes its generated Changesets input and restores its temporary config when the file still matches the override it wrote. Inspect and restore any partial versioning output before retrying.
 
 ## Use the saved handoff
 
-For a release run, pass the saved `candidate.json` and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Keep the saved JSON and build receipts across retries. [Image command and runner prerequisites](pipeline-example.md)
+For a release run, pass the saved preparation JSON and the same trusted `source_sha` to `ci-cd:release:images` from the candidate checkout. The image stage verifies the checkout against the handoff before building the archived candidate and publishing candidate tags. Pass both saved JSON files to `ci-cd:release:publish` from that same checkout. Keep the saved results and build receipts across retries. For a hotfix, pass the selected branch and protected attempt context to both commands. [Commands and runner prerequisites](pipeline-example.md)
 
 ## Check the handoff in the disposable reproduction
 

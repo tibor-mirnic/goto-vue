@@ -184,15 +184,22 @@ export const publishRelease = (release: Release, options: Options) => {
 };
 
 type ReleaseWithAliasesOptions = Parameters<typeof verifyPublicationInputs>[2] & Pick<Options, 'remote'>;
+type Stage = 'publication inputs' | 'Git publication' | 'image version aliases' | 'final published image verification';
+type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
 
 // Require immutable version tags or an authorized writer that serializes each alias across attempts.
 export const publishReleaseWithAliases = async (
   preparationJson: string,
   imageJson: string,
-  options: ReleaseWithAliasesOptions
+  options: ReleaseWithAliasesOptions,
+  report?: ReportProgress
 ) => {
+  report?.('Starting', 'publication inputs');
   const release = await verifyPublicationInputs(preparationJson, imageJson, options);
-  if (release.status === 'no-release') return release;
+  if (release.status === 'no-release') {
+    report?.('Completed', 'publication inputs');
+    return release;
+  }
 
   const { sourceSha, candidateSha, gitTags } = release;
   const images = release.images.map((image, index) => {
@@ -202,10 +209,15 @@ export const publishReleaseWithAliases = async (
     }
     return { ...image, gitTag: gitTags[index], versionAlias: `${repository}:${version}` };
   });
+  const names = images.map(({ packageName }) => packageName);
+  report?.('Completed', 'publication inputs', names);
 
   const { cwd, remote, hotfix } = options;
+  report?.('Starting', 'Git publication', names);
   publishRelease(release, { cwd, remote, activeBranches: hotfix?.activeBranches });
+  report?.('Completed', 'Git publication', names);
 
+  report?.('Starting', 'image version aliases', names);
   for (const { repository, version, digest, versionAlias } of images) {
     try {
       const observed = await candidateTagRegistry.resolve(repository, version);
@@ -218,7 +230,9 @@ export const publishReleaseWithAliases = async (
       throw new Error(`Could not publish image version alias ${versionAlias}. ${String(error)}`, { cause: error });
     }
   }
+  report?.('Completed', 'image version aliases', names);
 
+  report?.('Starting', 'final published image verification', names);
   for (const { repository, candidateTag, version, digest } of images) {
     for (const tag of [candidateTag, version]) {
       try {
@@ -230,5 +244,12 @@ export const publishReleaseWithAliases = async (
       }
     }
   }
-  return { status: 'completed' as const, sourceSha, candidateSha, images };
+  report?.('Completed', 'final published image verification', names);
+  return {
+    status: 'completed' as const,
+    sourceSha,
+    candidateSha,
+    ...(release.hotfix && { hotfix: release.hotfix }),
+    images
+  };
 };

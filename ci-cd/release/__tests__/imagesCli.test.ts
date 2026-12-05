@@ -96,6 +96,20 @@ const imageArgs = (sourceSha: string, receiptDir = receipts) => [
   'fixture-builder'
 ];
 
+const publishArgs = (sourceSha: string, manifest: string) => [
+  '--publish',
+  preparation,
+  manifest,
+  '--source-sha',
+  sourceSha,
+  '--source-ref',
+  'refs/heads/main',
+  '--registry-namespace',
+  namespace,
+  '--receipt-dir',
+  receipts
+];
+
 const manifestFor = (name: string, version: string) => JSON.stringify({ name, version });
 const digestOf = (name: string, version: string) =>
   `sha256:${createHash('sha256').update(manifestFor(name, version)).digest('hex')}`;
@@ -183,7 +197,7 @@ const mode = process.env.RELEASE_FIXTURE_MODE;
 const args = process.argv.slice(2);
 const arg = (name) => args[args.indexOf(name) + 1];
 const state = (file) => join(fixture, 'registry', file);
-const tagState = (name, tag) => state(mode === 'hotfix' ? name + ':' + tag : name);
+const tagState = (name, tag) => state(mode === 'hotfix' || !tag.startsWith('candidate-') ? name + ':' + tag : name);
 const log = (action, name) => appendFileSync(join(fixture, 'commands'), action + ' ' + name + '\\n');
 if (basename(process.argv[1]) === 'docker') {
   assert.deepEqual(args.slice(0, 2), ['buildx', 'build']);
@@ -213,11 +227,12 @@ const action = verbose ? args.shift() : process.argv[2];
 const [reference, tag] = args;
 const [, name] = /\\/([^/:@]+)[:@]/.exec(reference);
 if (action === 'tag') {
-  log('tag', name);
-  assert.match(tag, /^candidate-[a-f0-9]{40}$/);
+  const candidate = /^candidate-[a-f0-9]{40}$/.test(tag);
+  log(candidate ? 'tag' : 'alias', name);
+  if (!candidate) assert.match(tag, /^0[.]0[.](?:1|2-hotfix[.][12])$/);
   const digest = reference.split('@')[1];
   const body = readFileSync(state(digest));
-  if (mode === 'fail-tag') process.exit(2);
+  if (mode === 'fail-tag' || (mode === 'fail-alias' && !candidate && name === 'web')) process.exit(2);
   writeFileSync(tagState(name, tag), body);
   if (mode === 'move-first' && name === 'web') writeFileSync(state('api'), 'different manifest');
   process.exit(0);
@@ -307,6 +322,258 @@ const publicationSnapshot = () => ({
       .map((file) => [file, readFileSync(join(directory, file))])
   )
 });
+
+const saveImageManifest = (args: string[], mode?: string) => {
+  const result = run(args, mode);
+  expect(result.status, result.stderr).toBe(0);
+  const path = join(fixture, 'images.json');
+  write(path, result.stdout);
+  return path;
+};
+
+const expectedPublishedImages = (candidateSha: string, selected: typeof apps) =>
+  expectedImages(candidateSha, selected).map((image) => ({
+    ...image,
+    gitTag: `${image.packageName}-${image.version}`,
+    versionAlias: `${image.repository}:${image.version}`
+  }));
+
+test.each([1, 2])(
+  'publishes one ordered CLI result for %i apps after confirming Git and aliases',
+  (count) => {
+    const selected = apps.slice(0, count);
+    const { sourceSha, candidateSha } = prepare(selected);
+    const manifest = saveImageManifest(imageArgs(sourceSha));
+    const before = snapshot();
+
+    const published = run(publishArgs(sourceSha, manifest));
+
+    expect(published.status, published.stderr).toBe(0);
+    const images = expectedPublishedImages(candidateSha, selected);
+    expect(JSON.parse(published.stdout)).toEqual({ status: 'completed', sourceSha, candidateSha, images });
+    expect(published.stderr).toMatch(
+      /Completed publication inputs[\s\S]*Completed Git publication[\s\S]*Completed image version aliases[\s\S]*Completed final published image verification/
+    );
+    expect(git(`--git-dir=${remote}`, 'rev-parse', 'refs/heads/main')).toBe(candidateSha);
+    expect(snapshot()).toEqual({ ...before, remoteRefs: expect.any(String) });
+    for (const { gitTag, repository, digest, packageName, version } of images) {
+      expect(git(`--git-dir=${remote}`, 'rev-parse', `refs/tags/${gitTag}^{}`)).toBe(candidateSha);
+      expect(git(`--git-dir=${remote}`, 'cat-file', '-p', `refs/tags/${gitTag}`)).toContain(
+        `Image: ${repository}@${digest}`
+      );
+      expect(readFileSync(join(registry, `${packageName.split('/').at(-1)}:${version}`), 'utf8')).toBe(
+        manifestFor(packageName, version)
+      );
+    }
+  },
+  20_000
+);
+
+test('withholds publication output on partial alias failure and resumes after main advances', () => {
+  const { sourceSha, candidateSha } = prepare();
+  const manifest = saveImageManifest(imageArgs(sourceSha));
+  const args = publishArgs(sourceSha, manifest);
+  const failed = run(args, 'fail-alias');
+  expect(failed.status, failed.stderr).toBe(1);
+  expect(failed.stdout).toBe('');
+  expect(failed.stderr).toMatch(/during image version aliases[\s\S]*web:0\.0\.1/);
+  expect(git(`--git-dir=${remote}`, 'rev-parse', 'refs/heads/main')).toBe(candidateSha);
+  expect(existsSync(join(registry, 'api:0.0.1'))).toBe(true);
+  expect(existsSync(join(registry, 'web:0.0.1'))).toBe(false);
+
+  const advancedSha = git(
+    'commit-tree',
+    `${candidateSha}^{tree}`,
+    '-p',
+    candidateSha,
+    '-m',
+    'docs: update instructions'
+  );
+  git('push', '-q', 'origin', `${advancedSha}:refs/heads/main`);
+  const before = snapshot();
+  const traceBefore = trace().length;
+  const resumed = run(args);
+  expect(resumed.status, resumed.stderr).toBe(0);
+  expect(JSON.parse(resumed.stdout)).toEqual({
+    status: 'completed',
+    sourceSha,
+    candidateSha,
+    images: expectedPublishedImages(candidateSha, apps)
+  });
+  expect(snapshot()).toEqual(before);
+  expect(
+    trace()
+      .slice(traceBefore)
+      .filter((line) => /^(build|alias) /.test(line))
+  ).toEqual(['alias web']);
+}, 20_000);
+
+test('returns no-release publication without touching Git or the registry', () => {
+  const { sourceSha } = prepare([]);
+  const manifest = saveImageManifest(['--images', preparation, '--source-sha', sourceSha]);
+  const before = snapshot();
+  const published = run(['--publish', preparation, manifest, '--source-sha', sourceSha]);
+  expect(published.status, published.stderr).toBe(0);
+  expect(JSON.parse(published.stdout)).toEqual({ status: 'no-release', sourceSha });
+  expect(published.stderr).toContain('No apps to release.');
+  expect(snapshot()).toEqual(before);
+  expect(trace()).toEqual([]);
+});
+
+const expectFailedCli = (args: string[], error: RegExp, mode?: string) => {
+  const result = run(args, mode);
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toMatch(error);
+};
+
+test('rejects incompatible release flags and unselected ordinary branch or PR refs before publication', () => {
+  const { sourceSha } = prepare(apps.slice(0, 1));
+  const manifest = saveImageManifest(imageArgs(sourceSha));
+  const args = publishArgs(sourceSha, manifest);
+  const withoutRef = args.toSpliced(args.indexOf('--source-ref'), 2);
+  const before = publicationSnapshot();
+  const traceBefore = trace();
+
+  expectFailedCli([...args, '--prepare'], /mutually exclusive/);
+  expectFailedCli([...args, '--images', preparation], /mutually exclusive/);
+  expectFailedCli([...args, '--builder', 'fixture-builder'], /--builder requires --images/);
+  expectFailedCli([...args, '--onboarding-sha', sourceSha], /only supported for stable planning/);
+  expectFailedCli([...args, manifest], /requires one verified image manifest/);
+  expectFailedCli(args.toSpliced(2, 1), /requires one verified image manifest/);
+  expectFailedCli(args.toSpliced(3, 2), /requires --source-sha/);
+  for (const ref of ['refs/heads/ordinary', 'refs/pull/42/merge']) {
+    expectFailedCli([...withoutRef, '--source-ref', ref], /stable releases require/i);
+    expectFailedCli([...args, '--source-ref', ref], /conflicting values for --source-ref/i);
+  }
+  expect(publicationSnapshot()).toEqual(before);
+  expect(trace()).toEqual(traceBefore);
+}, 20_000);
+
+test('binds all hotfix CLI stages on an explicitly selected branch to trusted runner inputs', () => {
+  initializeWorkspace();
+  const [app] = apps;
+  const { packageName, directory, version: baseVersion } = app;
+  const baseTag = `${packageName}-v${baseVersion}`;
+  const branch = 'customer-recovery';
+  const branchRef = `refs/heads/${branch}`;
+  const targetVersion = '0.0.2';
+  const version = `${targetVersion}-hotfix.1`;
+  const gitTag = `${packageName}-${version}`;
+  const [baseImage] = expectedImages('', [app]);
+  const annotation = `Image: ${baseImage.repository}@${baseImage.digest}`;
+  write(
+    join(cwd, directory, 'package.json'),
+    JSON.stringify({ name: packageName, version: baseVersion, private: true })
+  );
+  const baseSha = commit(`chore: release ${packageName}:v${baseVersion}`);
+  git('tag', '-a', baseTag, '-m', annotation, baseSha);
+  const baseTagRef = `refs/tags/${baseTag}`;
+  const baseTagSha = git('rev-parse', baseTagRef);
+  git('switch', '-qc', branch);
+  write(join(cwd, directory, 'src/index.ts'), 'export const retries = 1;\n');
+  const sourceSha = commit('fix: handle customer retry');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  git('push', '-q', 'origin', 'main', branch, baseTagRef);
+
+  const contextPath = join(fixture, 'hotfix-context.json');
+  const binding = { packageName, targetVersion, branchRef };
+  const context = { baseTag, baseTagSha, activeBranches: [binding] };
+  const selection = ['--source-ref', branchRef, '--hotfix-context', contextPath];
+  const planArgs = ['--source-sha', sourceSha, ...selection];
+  write(
+    contextPath,
+    JSON.stringify({ ...context, activeBranches: [binding, { ...binding, branchRef: 'refs/heads/other' }] })
+  );
+  expectFailedCli(planArgs, /only active branch/);
+  expectFailedCli(['--prepare', '--source-sha', sourceSha, '--source-ref', branchRef], /provide --hotfix-context/);
+  write(contextPath, JSON.stringify(context));
+  const preview = run(planArgs);
+  expect(preview.status, preview.stderr).toBe(0);
+  const plan = JSON.parse(preview.stdout);
+  expect(plan).toMatchObject({
+    status: 'release',
+    baseTag,
+    baseTagSha,
+    branchRef,
+    sourceSha,
+    version,
+    gitTag,
+    candidateSha: null
+  });
+  const prepared = run(['--prepare', ...planArgs]);
+  expect(prepared.status, prepared.stderr).toBe(0);
+  const candidateSha = git('rev-parse', 'HEAD');
+  const preparationResult = JSON.parse(prepared.stdout);
+  const hotfix = { ...plan, candidateSha };
+  expect(preparationResult).toMatchObject({ sourceSha, candidateSha, hotfix, gitTags: [gitTag] });
+  write(preparation, prepared.stdout);
+
+  const image = imageArgs(sourceSha);
+  expectFailedCli(image, /independent hotfix selection/, 'hotfix');
+  expectFailedCli([...image, ...selection], /trusted hotfix selection and candidate/, 'hotfix');
+  write(contextPath, JSON.stringify({ ...context, candidateSha }));
+  const manifest = saveImageManifest([...image, ...selection], 'hotfix');
+  const staged = JSON.parse(readFileSync(manifest, 'utf8'));
+  expect(staged).toMatchObject({ sourceSha, candidateSha, hotfix });
+  const stablePublish = publishArgs(sourceSha, manifest);
+  const hotfixPublish = [...stablePublish.toSpliced(stablePublish.indexOf('--source-ref'), 2), ...selection];
+  const traceBefore = trace();
+  const remoteBefore = git(`--git-dir=${remote}`, 'show-ref');
+  expectFailedCli(stablePublish, /independent hotfix selection/, 'hotfix');
+  write(contextPath, JSON.stringify({ ...context, candidateSha: sourceSha }));
+  expectFailedCli(hotfixPublish, /saved hotfix version.*conflicts/i, 'hotfix');
+  write(contextPath, JSON.stringify({ ...context, candidateSha }));
+
+  // Even two matching handoffs cannot replace the runner's pinned base tag object.
+  git('tag', '-fa', baseTag, '-m', `Updated base annotation\n\n${annotation}`, baseSha);
+  const changedHotfix = { ...hotfix, baseTagSha: git('rev-parse', baseTagRef) };
+  write(preparation, JSON.stringify({ ...preparationResult, hotfix: changedHotfix }));
+  write(manifest, JSON.stringify({ ...staged, hotfix: changedHotfix }));
+  expectFailedCli(hotfixPublish, /must match the trusted tag object/, 'hotfix');
+  expect(trace()).toEqual(traceBefore);
+  expect(git(`--git-dir=${remote}`, 'show-ref')).toBe(remoteBefore);
+  git('update-ref', baseTagRef, baseTagSha);
+  write(preparation, prepared.stdout);
+  write(manifest, JSON.stringify(staged));
+
+  const published = run(hotfixPublish, 'hotfix');
+  expect(published.status, published.stderr).toBe(0);
+  expect(JSON.parse(published.stdout)).toEqual({
+    status: 'completed',
+    sourceSha,
+    candidateSha,
+    hotfix,
+    images: expectedPublishedImages(candidateSha, [{ ...app, version }])
+  });
+  expect(git(`--git-dir=${remote}`, 'rev-parse', branchRef, 'refs/heads/main', `refs/tags/${gitTag}^{}`)).toBe(
+    `${candidateSha}\n${baseSha}\n${candidateSha}`
+  );
+  expect(git('rev-parse', branchRef)).toBe(sourceSha);
+
+  git('fetch', '-q', 'origin', `refs/tags/${gitTag}:refs/tags/${gitTag}`);
+  git('update-ref', branchRef, candidateSha, sourceSha);
+  const retryTraceBefore = trace().length;
+  const retry = run(hotfixPublish, 'hotfix');
+  expect(retry.status, retry.stderr).toBe(0);
+  expect(retry.stdout).toBe(published.stdout);
+  expect(
+    trace()
+      .slice(retryTraceBefore)
+      .filter((line) => /^(build|alias) /.test(line))
+  ).toEqual([]);
+
+  write(contextPath, JSON.stringify(context));
+  const noRelease = run(['--prepare', '--source-sha', candidateSha, ...selection]);
+  expect(noRelease.status, noRelease.stderr).toBe(0);
+  expect(JSON.parse(noRelease.stdout)).toMatchObject({ status: 'no-release', sourceSha: candidateSha });
+  write(preparation, noRelease.stdout);
+  const noReleaseImage = saveImageManifest(['--images', preparation, '--source-sha', candidateSha, ...selection]);
+  const noReleasePublish = run(['--publish', preparation, noReleaseImage, '--source-sha', candidateSha, ...selection]);
+  expect(noReleasePublish.status, noReleasePublish.stderr).toBe(0);
+  expect(JSON.parse(noReleasePublish.stdout)).toEqual(JSON.parse(readFileSync(noReleaseImage, 'utf8')));
+}, 30_000);
 
 test.each([1, 2])('verifies publication inputs for %i selected apps using read-only receipts', async (count) => {
   const selected = apps.slice(0, count);

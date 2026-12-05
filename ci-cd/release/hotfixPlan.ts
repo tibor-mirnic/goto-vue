@@ -29,8 +29,10 @@ export type HotfixSelectionOptions = {
 type HotfixPlanOptions = HotfixSelectionOptions & {
   cwd: string;
   git?: Git;
-  savedAttempt?: SavedHotfixAttempt;
-};
+} & (
+    | { savedAttempt?: SavedHotfixAttempt; expectedCandidateSha?: undefined }
+    | { savedAttempt?: undefined; expectedCandidateSha: string }
+  );
 
 export type HotfixVersionPlan = HotfixLine &
   (
@@ -146,7 +148,8 @@ export const inspectHotfixPlan = ({
   selection,
   activeBranches,
   git = gitIn(cwd),
-  savedAttempt
+  savedAttempt,
+  expectedCandidateSha
 }: HotfixPlanOptions): {
   plan: HotfixVersionPlan;
   app?: AppVersionPlan;
@@ -162,7 +165,7 @@ export const inspectHotfixPlan = ({
   if (branchRef === 'refs/heads/main') throw new Error('Hotfix planning requires a separate branch from main.');
 
   const tip = readHotfixBranchTip(git, branchRef);
-  if (!savedAttempt && tip !== sourceSha) {
+  if (!savedAttempt && expectedCandidateSha === undefined && tip !== sourceSha) {
     throw new Error(`Hotfix source SHA ${sourceSha} must match the tip of ${branchRef} at ${tip}.`);
   }
   requireFullHistory(git);
@@ -201,17 +204,21 @@ export const inspectHotfixPlan = ({
     };
   };
 
-  if (savedAttempt) {
-    if ((Object.keys(line) as (keyof HotfixLine)[]).some((key) => savedAttempt[key] !== line[key])) {
-      throw new Error('Saved hotfix attempt must match the verified app, base, target, branch and source.');
-    }
-    requireSha('saved hotfix candidate', savedAttempt.candidateSha);
-    const release = published.get(savedAttempt.version);
+  if (savedAttempt && (Object.keys(line) as (keyof HotfixLine)[]).some((key) => savedAttempt[key] !== line[key])) {
+    throw new Error('Saved hotfix attempt must match the verified app, base, target, branch and source.');
+  }
+  const candidateSha = savedAttempt?.candidateSha ?? expectedCandidateSha;
+  let attemptedVersion = savedAttempt?.version;
+  if (candidateSha !== undefined) {
+    requireSha('saved hotfix candidate', candidateSha);
+    attemptedVersion ??= manifestsAt(candidateSha).get(packageName)?.manifest.version;
+    if (!attemptedVersion) throw new Error(`Saved hotfix candidate ${candidateSha} has no version for ${packageName}.`);
+    const release = published.get(attemptedVersion);
     if (release !== undefined) {
-      if (release.candidateSha !== savedAttempt.candidateSha || release.sourceSha !== sourceSha) {
-        throw new Error(`Published hotfix ${savedAttempt.version} conflicts with the saved source or candidate.`);
+      if (release.candidateSha !== candidateSha || release.sourceSha !== sourceSha) {
+        throw new Error(`Published hotfix ${attemptedVersion} conflicts with the saved source or candidate.`);
       }
-      return releasePlan(savedAttempt.version, savedAttempt.candidateSha);
+      return releasePlan(attemptedVersion, candidateSha);
     }
     if (tip !== sourceSha) {
       throw new Error(`Saved hotfix attempt is stale. ${branchRef} advanced from ${sourceSha} to ${tip}.`);
@@ -229,12 +236,13 @@ export const inspectHotfixPlan = ({
   }
   const contributions = readHotfixContributions(cwd, git, packageName, latest, history.slice(latest.index + 1));
   if (contributions.length === 0) {
-    if (savedAttempt) throw new Error('Saved hotfix attempt requires unreleased image impact for the selected app.');
+    if (candidateSha !== undefined)
+      throw new Error('Saved hotfix attempt requires unreleased image impact for the selected app.');
     return { plan: { ...line, status: 'no-release', version: null, gitTag: null, candidateSha: null } };
   }
 
   const version = calculateHotfixVersion(baseVersion, latest.sha === base.baseSha ? undefined : latest.version);
-  if (!savedAttempt) {
+  if (candidateSha === undefined) {
     return {
       ...releasePlan(version, null),
       app: {
@@ -247,17 +255,15 @@ export const inspectHotfixPlan = ({
       }
     };
   }
-  if (savedAttempt.version !== version) {
-    throw new Error(
-      `Saved hotfix version ${savedAttempt.version} conflicts with the verified next version ${version}.`
-    );
+  if (attemptedVersion !== version) {
+    throw new Error(`Saved hotfix version ${attemptedVersion} conflicts with the verified next version ${version}.`);
   }
   verifyHotfixCommit(
     git,
-    { sha: savedAttempt.candidateSha, parentSha: sourceSha, packageName, version, previousVersion: latest.version },
+    { sha: candidateSha, parentSha: sourceSha, packageName, version, previousVersion: latest.version },
     manifestsAt
   );
-  return releasePlan(version, savedAttempt.candidateSha);
+  return releasePlan(version, candidateSha);
 };
 
 export const createHotfixReleasePlan = (options: HotfixPlanOptions) => inspectHotfixPlan(options).plan;
