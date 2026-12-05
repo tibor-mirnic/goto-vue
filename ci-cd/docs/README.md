@@ -6,6 +6,8 @@ The read-only planner previews which of `@goto/api`, `@goto/nuxt-app` and `@goto
 
 Prepare a versioned local commit after validation and verify the exact SHA for the image build. [Prepare and verify a release candidate](release-candidate.md)
 
+Exercise the candidate handoff, registry retries and digest-based delivery with a disposable local registry. [Run the release rehearsal](release-rehearsal.md)
+
 Build the app images and verify Vite static delivery, Hono and Nuxt SSR together on your machine. [Run the local Compose stack](local-stack.md)
 
 ## Release pipeline
