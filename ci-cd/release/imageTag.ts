@@ -1,9 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  fsyncSync,
+  linkSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import type { CandidateImageBuild } from './imageBuild.ts';
+import { gitIn } from './history.ts';
+import { type CandidateImageBuild, isWithinCandidateCheckout } from './imageBuild.ts';
+import { isImageDigest } from './imageReference.ts';
 import { type CandidateTagRegistry, candidateTagRegistry } from './imageRegistry.ts';
 
 type CandidateImage = Omit<CandidateImageBuild, 'digest'>;
@@ -14,8 +28,6 @@ const imageReference = ({ repository, candidateTag }: CandidateImage) => `${repo
 
 const receiptPath = (directory: string, image: CandidateImage) =>
   join(directory, `${createHash('sha256').update(imageReference(image)).digest('hex')}.json`);
-
-const isDigest = (value: unknown): value is string => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
 
 const hasCode = (error: unknown, code: string) => error instanceof Error && 'code' in error && error.code === code;
 
@@ -44,7 +56,7 @@ const readReceipt = (directory: string, image: CandidateImage): CandidateImageBu
     throw error;
   }
   const receipt: unknown = JSON.parse(contents);
-  if (typeof receipt !== 'object' || receipt === null || !('digest' in receipt) || !isDigest(receipt.digest)) {
+  if (typeof receipt !== 'object' || receipt === null || !('digest' in receipt) || !isImageDigest(receipt.digest)) {
     throw new Error('The retained build receipt has an invalid digest.');
   }
   const expected = { ...imageIdentity(image), digest: receipt.digest };
@@ -54,6 +66,23 @@ const readReceipt = (directory: string, image: CandidateImage): CandidateImageBu
   return expected;
 };
 
+export const readReceiptDirectory = (
+  cwd: string,
+  checkout: string,
+  path: string | undefined,
+  { writable = false } = {}
+) => {
+  if (!path) throw new Error('Provide a trusted receipt directory with --receipt-dir.');
+  const directory = realpathSync.native(path);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  if (isWithinCandidateCheckout(directory, checkout, gitIn(cwd, env))) {
+    throw new Error('The receipt directory must be outside the candidate checkout and its Git directories.');
+  }
+  if (!statSync(directory).isDirectory()) throw new Error(`Expected a receipt directory at ${directory}.`);
+  accessSync(directory, constants.R_OK | constants.X_OK | (writable ? constants.W_OK : 0));
+  return directory;
+};
+
 // Use an existing, trusted directory outside Git that the runner retains across attempts.
 // Call this with Buildx output in onBuilt, before attempting to publish its tag.
 export const saveCandidateImageReceipt = (directory: string, image: CandidateImageBuild) => {
@@ -61,7 +90,7 @@ export const saveCandidateImageReceipt = (directory: string, image: CandidateIma
   const temporary = `${path}.${randomUUID()}.tmp`;
   const receipt = { ...imageIdentity(image), digest: image.digest };
   try {
-    if (!isDigest(receipt.digest)) throw new Error('Expected a top-level image digest from the build.');
+    if (!isImageDigest(receipt.digest)) throw new Error('Expected a top-level image digest from the build.');
     const file = openSync(temporary, 'wx', 0o600);
     try {
       try {

@@ -7,6 +7,9 @@ const registry = new RegExp(`^(?:${hostLabel}(?:\\.${hostLabel})*|\\[([a-fA-F0-9
 
 export const isImageRepositoryComponent = (component: string) => repositoryComponent.test(component);
 
+export const isImageDigest = (value: unknown): value is string =>
+  typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
+
 export const isImageRegistryHost = (host: string) => {
   const match = registry.exec(host);
   if (!match || (host !== 'localhost' && !/[.:A-Z]/.test(host))) return false;

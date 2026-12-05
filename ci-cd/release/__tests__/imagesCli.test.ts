@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,7 +16,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
+import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
+
+import { verifyPublicationInputs } from '../publicationInputs.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
@@ -240,7 +243,10 @@ beforeEach(() => {
   }
 });
 
-afterEach(() => rmSync(fixture, { recursive: true, force: true }));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(fixture, { recursive: true, force: true });
+});
 
 test.each([1, 2])('emits one ordered verified manifest for %i selected apps', (count) => {
   const selected = apps.slice(0, count);
@@ -261,6 +267,141 @@ test.each([1, 2])('emits one ordered verified manifest for %i selected apps', (c
   expect(readdirSync(receipts)).toHaveLength(count);
   expect(readdirSync(scratch)).toEqual([]);
   expect(snapshot()).toEqual(before);
+});
+
+const setupPublicationInputs = (selected = apps) => {
+  const { sourceSha, candidateSha } = prepare(selected);
+  const result = run(imageArgs(sourceSha));
+  expect(result.status, result.stderr).toBe(0);
+  const manifest = join(fixture, 'images.json');
+  write(manifest, result.stdout);
+  vi.stubEnv('PATH', [join(fixture, 'bin'), gitEnvironment.PATH].join(delimiter));
+  vi.stubEnv('RELEASE_FIXTURE', fixture);
+  vi.stubEnv('RELEASE_FIXTURE_MODE', '');
+  return {
+    preparationJson: readFileSync(preparation, 'utf8'),
+    imageJson: readFileSync(manifest, 'utf8'),
+    options: { cwd, sourceSha, registryNamespace: namespace, receiptDirectory: receipts },
+    candidateSha
+  };
+};
+
+const publicationSnapshot = () => ({
+  git: snapshot(),
+  files: [registry, receipts].map((directory) =>
+    readdirSync(directory)
+      .sort()
+      .map((file) => [file, readFileSync(join(directory, file))])
+  )
+});
+
+test.each([1, 2])('verifies publication inputs for %i selected apps using read-only receipts', async (count) => {
+  const selected = apps.slice(0, count);
+  const { preparationJson, imageJson, options, candidateSha } = setupPublicationInputs(selected);
+  const before = publicationSnapshot();
+  const traceBefore = trace().length;
+  const { releaseCommitSubject, releaseCommitMessage, gitTags } = JSON.parse(preparationJson);
+  chmodSync(receipts, 0o500);
+  try {
+    await expect(verifyPublicationInputs(preparationJson, imageJson, options)).resolves.toEqual({
+      status: 'release',
+      sourceSha: options.sourceSha,
+      candidateSha,
+      preparationDir: cwd,
+      releaseCommitSubject,
+      releaseCommitMessage,
+      gitTags,
+      images: expectedImages(candidateSha, selected)
+    });
+  } finally {
+    chmodSync(receipts, 0o700);
+  }
+  expect(trace().slice(traceBefore)).toEqual(
+    selected.map(({ packageName }) => `resolve ${packageName.split('/').at(-1)}`)
+  );
+  expect(publicationSnapshot()).toEqual(before);
+});
+
+test('rejects publication inputs with mismatched SHAs or ordered image identities before resolving any tag', async () => {
+  const { preparationJson, imageJson, options, candidateSha } = setupPublicationInputs();
+  const before = publicationSnapshot();
+  const traceBefore = trace();
+  const images = expectedImages(candidateSha, apps);
+  const manifest = { status: 'release', sourceSha: options.sourceSha, candidateSha, images };
+  const [first, second] = images;
+
+  await expect(
+    verifyPublicationInputs(preparationJson, imageJson, { ...options, sourceSha: candidateSha })
+  ).rejects.toThrow(/selected source/i);
+  await expect(
+    verifyPublicationInputs(preparationJson, imageJson, { ...options, registryNamespace: 'registry.example/other' })
+  ).rejects.toThrow(/candidate image identity/i);
+  const preparationResult = JSON.parse(preparationJson);
+  await expect(
+    verifyPublicationInputs(
+      JSON.stringify({ ...preparationResult, gitTags: [...preparationResult.gitTags].reverse() }),
+      imageJson,
+      options
+    )
+  ).rejects.toThrow(/ordered Git tags/i);
+  await expect(verifyPublicationInputs(preparationJson, '{', options)).rejects.toThrow(/invalid.*JSON/i);
+
+  for (const [altered, error] of [
+    [{ ...manifest, sourceSha: candidateSha }, /source SHA/i],
+    [{ ...manifest, candidateSha: options.sourceSha }, /candidate SHA/i],
+    [{ ...manifest, images: [first] }, /every candidate app/i],
+    [{ ...manifest, images: [first, first] }, /demo\/web.*identity/i],
+    [{ ...manifest, images: [second, first] }, /demo\/api.*identity/i],
+    [{ ...manifest, images: [first, { ...second, repository: 'registry.example/other/web' }] }, /identity/i],
+    [{ ...manifest, images: [first, { ...second, candidateTag: 'latest' }] }, /identity/i],
+    [{ ...manifest, images: [first, { ...second, digest: 'sha256:invalid' }] }, /valid digest/i]
+  ] as const) {
+    await expect(verifyPublicationInputs(preparationJson, JSON.stringify(altered), options)).rejects.toThrow(error);
+  }
+  expect(trace()).toEqual(traceBefore);
+  expect(publicationSnapshot()).toEqual(before);
+});
+
+test('fails publication inputs when the last manifest digest, receipt or registry tag disagrees', async () => {
+  const { preparationJson, imageJson, options, candidateSha } = setupPublicationInputs();
+  const images = expectedImages(candidateSha, apps);
+  const [first, second] = images;
+  const lastReference = `${second.repository}:${second.candidateTag}`;
+  const receiptKey = createHash('sha256').update(lastReference).digest('hex');
+  const receipt = join(receipts, `${receiptKey}.json`);
+  const verify = async (json: string, error: RegExp, receiptDirectory = receipts) => {
+    const before = publicationSnapshot();
+    const traceBefore = trace().length;
+    await expect(verifyPublicationInputs(preparationJson, json, { ...options, receiptDirectory })).rejects.toThrow(
+      error
+    );
+    expect(publicationSnapshot()).toEqual(before);
+    return trace().slice(traceBefore);
+  };
+
+  const tampered = {
+    status: 'release',
+    sourceSha: options.sourceSha,
+    candidateSha,
+    images: [first, { ...second, digest: first.digest }]
+  };
+  await expect(verify(JSON.stringify(tampered), /demo\/web.*expected manifest digest/i)).resolves.toEqual([
+    'resolve api',
+    'resolve web'
+  ]);
+  const tagContents = readFileSync(join(registry, 'web'), 'utf8');
+  write(join(registry, 'web'), 'a different current top-level manifest');
+  await expect(verify(imageJson, /demo\/web.*verification resolved digest/i)).resolves.toEqual([
+    'resolve api',
+    'resolve web'
+  ]);
+  write(join(registry, 'web'), tagContents);
+
+  const alias = join(fixture, 'untrusted-receipts');
+  symlinkSync(join(cwd, 'dist'), alias, 'dir');
+  await expect(verify(imageJson, /receipt directory.*outside/i, alias)).resolves.toEqual([]);
+  rmSync(receipt);
+  await expect(verify(imageJson, /demo\/web.*no trusted build receipt/i)).resolves.toEqual(['resolve api']);
 });
 
 test('retains the first receipt after the second build fails and only builds the missing image on retry', () => {
@@ -343,12 +484,32 @@ test('rejects a receipt directory inside the checkout even when Git ignores it',
   expect(snapshot()).toEqual(before);
 });
 
-test('consumes an actual no-release result with no Docker, registry or receipt options', () => {
+test('consumes actual no-release publication inputs without a candidate checkout, Docker, registry or receipts', async () => {
   const { sourceSha } = prepare([]);
   const before = snapshot();
   const result = run(['--images', preparation, '--source-sha', sourceSha]);
   expect(result.status, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual({ status: 'no-release', sourceSha });
+  const options = { cwd: join(fixture, 'absent'), sourceSha };
+  const preparationJson = readFileSync(preparation, 'utf8');
+  await expect(verifyPublicationInputs(preparationJson, result.stdout, options)).resolves.toEqual({
+    status: 'no-release',
+    sourceSha
+  });
+  await expect(
+    verifyPublicationInputs(
+      preparationJson,
+      JSON.stringify({ status: 'no-release', sourceSha: 'a'.repeat(40) }),
+      options
+    )
+  ).rejects.toThrow(/selected source SHA/i);
+  await expect(
+    verifyPublicationInputs(preparationJson, JSON.stringify({ status: 'release', sourceSha, images: [] }), options)
+  ).rejects.toThrow(/no-release image manifest/i);
+  for (const candidate of [{ candidateSha: sourceSha }, { preparationDir: cwd }]) {
+    const altered = JSON.stringify({ ...JSON.parse(preparationJson), ...candidate });
+    await expect(verifyPublicationInputs(altered, result.stdout, options)).rejects.toThrow(/no-release.*metadata/i);
+  }
   expect(trace()).toEqual([]);
   expect(snapshot()).toEqual(before);
 });

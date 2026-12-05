@@ -104,6 +104,8 @@ export const readImageHandoff = (json: string, { cwd, sourceSha, registryNamespa
     if (
       input.releaseCommitSubject !== null ||
       input.releaseCommitMessage !== null ||
+      'candidateSha' in input ||
+      'preparationDir' in input ||
       !isDeepStrictEqual(input.gitTags, []) ||
       input.apps.some((app: unknown) => !isRecord(app) || app.proposedVersion !== null)
     ) {
