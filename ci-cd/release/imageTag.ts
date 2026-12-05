@@ -18,7 +18,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { gitIn } from './history.ts';
 import { type CandidateImageBuild, isWithinCandidateCheckout } from './imageBuild.ts';
 import { isImageDigest } from './imageReference.ts';
-import { type CandidateTagRegistry, candidateTagRegistry } from './imageRegistry.ts';
+import {
+  type CandidateTagRegistry,
+  candidateTagRegistry,
+  publishMissingImageTag,
+  verifyImageTagDigest
+} from './imageRegistry.ts';
 
 type CandidateImage = Omit<CandidateImageBuild, 'digest'>;
 
@@ -144,11 +149,11 @@ export const verifyCandidateTag = async (
   try {
     const receipt = readReceipt(receiptDirectory, image);
     if (!receipt) throw new Error('No trusted build receipt is available.');
-    const resolved = await registry.resolve(image.repository, image.candidateTag);
-    if (resolved === undefined) throw new Error('The candidate tag is absent.');
-    if (resolved !== receipt.digest) {
-      throw new Error(`Verification resolved digest ${resolved}, expected ${receipt.digest}.`);
-    }
+    await verifyImageTagDigest(
+      registry,
+      { repository: image.repository, tag: image.candidateTag, digest: receipt.digest },
+      'The candidate tag is absent.'
+    );
     return receipt;
   } catch (error) {
     throw new Error(`Could not verify candidate image ${imageReference(image)}. ${String(error)}`, { cause: error });
@@ -172,23 +177,7 @@ export const publishCandidateTag = async (
       return receipt;
     }
 
-    let writeError: Error | undefined;
-    try {
-      await registry.publish(repository, candidateTag, digest);
-    } catch (error) {
-      writeError = error instanceof Error ? error : new Error('The registry write failed.', { cause: error });
-    }
-
-    try {
-      const resolved = await registry.resolve(repository, candidateTag);
-      if (resolved === undefined) throw new Error('The tag is still absent after publication.');
-      if (resolved !== digest) throw new Error(`Verification resolved digest ${resolved}, expected ${digest}.`);
-    } catch (error) {
-      if (writeError) {
-        throw new AggregateError([writeError, error], `Publication failed. ${writeError.message} ${String(error)}`);
-      }
-      throw error;
-    }
+    await publishMissingImageTag(registry, { repository, tag: candidateTag, digest });
     return receipt;
   } catch (error) {
     throw new Error(`Could not verify candidate image ${imageReference(image)}. ${String(error)}`, { cause: error });

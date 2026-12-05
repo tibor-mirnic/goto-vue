@@ -94,6 +94,8 @@ Use Docker Buildx with a builder that supports pushes by digest, such as `docker
 
 The wrapper passes the file and flags to `vpx --silent ci-cd/release.ts --images`. Progress goes to stderr. After all candidate tags resolve to the expected digests, stdout contains one JSON object with `status: release`, `sourceSha`, `candidateSha` and `images`. Each image has `packageName`, `directory`, `version`, `repository`, `candidateTag` and `digest`. Combine `repository` and `digest` as `<repository>@<digest>` for an immutable image reference. An explicit invocation with `no-release` preparation JSON returns `status: no-release` and `sourceSha` without registry access.
 
+The planned publication job uses the internal publisher with both saved results. Keep version aliases immutable or serialize all attempts with one authorized writer per alias. Retain the saved image result with the preparation and receipts so interrupted alias publication can resume from the original digests. [Image version aliases](README.md#image-version-aliases)
+
 ## Planned hotfix job
 
 This example reuses the full checkout, install, build, lint and test jobs above. The runner receives the hotfix selection from an authorized release request and checks it against the trusted push event. It supplies separately maintained, trusted branch bindings keyed by app and target patch. The checkout contains the selected full branch ref at the trusted event tip and the published release tags. The example selects `refs/heads/maintenance/vite-1.4`, an arbitrary branch name, for one app's published stable tag.

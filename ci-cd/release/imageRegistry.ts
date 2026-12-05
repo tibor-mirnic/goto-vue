@@ -81,3 +81,35 @@ export const candidateTagRegistry: CandidateTagRegistry = {
     await runCrane(['tag', `${repository}@${digest}`, tag]);
   }
 };
+
+type TagBinding = { repository: string; tag: string; digest: string };
+
+export const verifyImageTagDigest = async (
+  registry: CandidateTagRegistry,
+  { repository, tag, digest }: TagBinding,
+  absentMessage = 'The tag is absent.'
+) => {
+  const resolved = await registry.resolve(repository, tag);
+  if (resolved === undefined) throw new Error(absentMessage);
+  if (resolved !== digest) throw new Error(`Verification resolved digest ${resolved}, expected ${digest}.`);
+};
+
+// Require an authoritative absence and immutable tags or serialized authorized writers.
+export const publishMissingImageTag = async (registry: CandidateTagRegistry, binding: TagBinding) => {
+  const { repository, tag, digest } = binding;
+  let writeError: Error | undefined;
+  try {
+    await registry.publish(repository, tag, digest);
+  } catch (error) {
+    writeError = error instanceof Error ? error : new Error('The registry write failed.', { cause: error });
+  }
+
+  try {
+    await verifyImageTagDigest(registry, binding, 'The tag is still absent after publication.');
+  } catch (error) {
+    if (writeError) {
+      throw new AggregateError([writeError, error], `Publication failed. ${writeError.message} ${String(error)}`);
+    }
+    throw error;
+  }
+};

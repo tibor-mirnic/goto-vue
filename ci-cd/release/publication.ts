@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { formatReleaseTagAnnotation } from './evidence.ts';
 import { requireSha } from './history.ts';
 import type { HotfixSelectionOptions, HotfixVersionPlan } from './hotfixPlan.ts';
+import { candidateTagRegistry, publishMissingImageTag, verifyImageTagDigest } from './imageRegistry.ts';
 import type { Git } from './manifests.ts';
+import { verifyPublicationInputs } from './publicationInputs.ts';
 import { type PublicationRelease, openPublicationRemote } from './publicationRemote.ts';
 
 type Options = Parameters<typeof openPublicationRemote>[0] & {
@@ -179,4 +181,54 @@ export const publishRelease = (release: Release, options: Options) => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+};
+
+type ReleaseWithAliasesOptions = Parameters<typeof verifyPublicationInputs>[2] & Pick<Options, 'remote'>;
+
+// Require immutable version tags or an authorized writer that serializes each alias across attempts.
+export const publishReleaseWithAliases = async (
+  preparationJson: string,
+  imageJson: string,
+  options: ReleaseWithAliasesOptions
+) => {
+  const release = await verifyPublicationInputs(preparationJson, imageJson, options);
+  if (release.status === 'no-release') return release;
+
+  const { sourceSha, candidateSha, gitTags } = release;
+  const images = release.images.map((image, index) => {
+    const { repository, version } = image;
+    if (!/^\w[\w.-]{0,127}$/.test(version)) {
+      throw new Error(`Version ${version} for ${image.packageName} cannot be used as an image version tag.`);
+    }
+    return { ...image, gitTag: gitTags[index], versionAlias: `${repository}:${version}` };
+  });
+
+  const { cwd, remote, hotfix } = options;
+  publishRelease(release, { cwd, remote, activeBranches: hotfix?.activeBranches });
+
+  for (const { repository, version, digest, versionAlias } of images) {
+    try {
+      const observed = await candidateTagRegistry.resolve(repository, version);
+      if (observed === undefined) {
+        await publishMissingImageTag(candidateTagRegistry, { repository, tag: version, digest });
+      } else if (observed !== digest) {
+        throw new Error(`The existing tag digest ${observed} conflicts with Git's verified digest ${digest}.`);
+      }
+    } catch (error) {
+      throw new Error(`Could not publish image version alias ${versionAlias}. ${String(error)}`, { cause: error });
+    }
+  }
+
+  for (const { repository, candidateTag, version, digest } of images) {
+    for (const tag of [candidateTag, version]) {
+      try {
+        await verifyImageTagDigest(candidateTagRegistry, { repository, tag, digest });
+      } catch (error) {
+        throw new Error(`Could not verify published image tag ${repository}:${tag}. ${String(error)}`, {
+          cause: error
+        });
+      }
+    }
+  }
+  return { status: 'completed' as const, sourceSha, candidateSha, images };
 };
