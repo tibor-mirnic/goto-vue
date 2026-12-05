@@ -18,14 +18,18 @@ export const parseHotfixVersion = (version: string) => {
   return { targetVersion, counter };
 };
 
-export const calculateHotfixVersion = (stableVersion: string, previousVersion?: string) => {
+export const hotfixTargetVersion = (stableVersion: string) => {
   const parts = stableVersionName.test(stableVersion) ? safeVersionParts(stableVersion) : undefined;
   if (!parts) throw new Error(`Invalid stable version ${JSON.stringify(stableVersion)} for a hotfix.`);
 
   const [major, minor, patch] = parts;
   const nextPatch = patch + 1;
   if (!Number.isSafeInteger(nextPatch)) throw new Error(`Could not increment the patch in ${stableVersion}.`);
-  const targetVersion = `${major}.${minor}.${nextPatch}`;
+  return `${major}.${minor}.${nextPatch}`;
+};
+
+export const calculateHotfixVersion = (stableVersion: string, previousVersion?: string) => {
+  const targetVersion = hotfixTargetVersion(stableVersion);
   if (previousVersion === undefined) return `${targetVersion}-hotfix.1`;
 
   const previous = parseHotfixVersion(previousVersion);

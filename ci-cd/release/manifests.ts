@@ -12,7 +12,13 @@ export const packageNamePattern = '(?:@[a-z0-9._-]+/)?[a-z0-9_-][a-z0-9._-]*';
 const version = new RegExp(`^${versionPattern}$`);
 const packageName = new RegExp(`^${packageNamePattern}$`);
 
-export const parseManifest = (content: string, location: string): AppManifest => {
+type ManifestReadOptions = { requireStableVersion?: boolean };
+
+export const parseManifest = (
+  content: string,
+  location: string,
+  { requireStableVersion = true }: ManifestReadOptions = {}
+): AppManifest => {
   let manifest: unknown;
   try {
     manifest = JSON.parse(content);
@@ -24,9 +30,11 @@ export const parseManifest = (content: string, location: string): AppManifest =>
     manifest === null ||
     !('version' in manifest) ||
     typeof manifest.version !== 'string' ||
-    !version.test(manifest.version)
+    !manifest.version ||
+    (requireStableVersion && !version.test(manifest.version))
   ) {
-    throw new Error(`Expected an app manifest with an X.Y.Z version at ${location}.`);
+    const expected = requireStableVersion ? 'an X.Y.Z version' : 'a version';
+    throw new Error(`Expected an app manifest with ${expected} at ${location}.`);
   }
   if (
     !('name' in manifest) ||
@@ -41,8 +49,8 @@ export const parseManifest = (content: string, location: string): AppManifest =>
   return manifest as AppManifest;
 };
 
-export const readManifest = (git: Git, location: string, object = location) =>
-  parseManifest(git('cat-file', 'blob', object), location);
+export const readManifest = (git: Git, location: string, object = location, options?: ManifestReadOptions) =>
+  parseManifest(git('cat-file', 'blob', object), location, options);
 
 export const checkManifestVersionChange = (
   path: string,
@@ -61,7 +69,7 @@ export const checkManifestVersionChange = (
 
 export const appChangelogPath = (manifestPath: string) => manifestPath.replace(/package\.json$/, 'CHANGELOG.md');
 
-export const createManifestReader = (git: Git) => {
+export const createManifestReader = (git: Git, options?: ManifestReadOptions) => {
   const manifestsByObject = new Map<string, AppManifest>();
   return (sha: string): AppManifests => {
     const files = new Set(
@@ -82,7 +90,7 @@ export const createManifestReader = (git: Git) => {
       if (mode !== '100644' && mode !== '100755') {
         throw new Error(`App manifest ${sha}:${path} must be a regular file.`);
       }
-      const manifest = manifestsByObject.get(object) ?? readManifest(git, `${sha}:${path}`, object);
+      const manifest = manifestsByObject.get(object) ?? readManifest(git, `${sha}:${path}`, object, options);
       manifestsByObject.set(object, manifest);
       const previous = manifests.get(manifest.name);
       if (previous) {

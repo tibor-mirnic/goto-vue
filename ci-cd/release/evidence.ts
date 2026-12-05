@@ -6,6 +6,7 @@ import {
   type Git,
   appChangelogPath,
   checkManifestVersionChange,
+  createManifestReader,
   packageNamePattern,
   readManifest,
   versionPattern
@@ -65,22 +66,35 @@ type ReleaseTag = {
   objectSha: string;
 };
 
-const releaseTagsByCommit = (git: Git, history: ReadonlySet<string>) => {
+const readReleaseTags = (git: Git) => {
   const refs = git(
     'for-each-ref',
-    '--format=%(refname:lstrip=2)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)',
+    '--format=%(refname:lstrip=2)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)%00%(symref)',
     'refs/tags'
   ).trimEnd();
 
+  return refs.split('\n').flatMap((ref) => {
+    const [name, objectType, objectSha, targetType, targetSha, symbolicTarget] = ref.split('\0');
+    if (!releaseTagMarker.test(name)) return [];
+    return [
+      {
+        name,
+        objectSha,
+        targetType,
+        targetSha,
+        annotated: objectType === 'tag' && targetType === 'commit' && !symbolicTarget
+      }
+    ];
+  });
+};
+
+const releaseTagsByCommit = (git: Git, refs: ReturnType<typeof readReleaseTags>, history: ReadonlySet<string>) => {
   const tags = new Map<string, ReleaseTag[]>();
-  if (!refs) return tags;
-  for (const ref of refs.split('\n')) {
-    const [name, objectType, objectSha, targetType, targetSha] = ref.split('\0');
-    if (!releaseTagMarker.test(name)) continue;
+  for (const tag of refs) {
+    const { objectSha, targetType, targetSha } = tag;
     const sha = targetType === 'tag' ? git('rev-parse', '--verify', `${objectSha}^{}`).trim() : targetSha || objectSha;
     if (!history.has(sha)) continue;
 
-    const tag = { name, annotated: objectType === 'tag' && targetType === 'commit', objectSha };
     const existing = tags.get(sha);
     if (existing) existing.push(tag);
     else tags.set(sha, [tag]);
@@ -162,7 +176,11 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
     }
     const tagObject = git('cat-file', 'tag', tag.objectSha);
     const [headers, ...paragraphs] = tagObject.split('\n\n');
-    if (!headers.split('\n').includes(`tag ${tag.name}`)) {
+    const [object, type, name] = headers.split('\n', 3);
+    if (object !== `object ${sha}` || type !== 'type commit') {
+      throw releaseError(commit.sha, `Tag ${tag.name} must be annotated and point directly to this commit.`);
+    }
+    if (name !== `tag ${tag.name}`) {
       throw releaseError(commit.sha, `Tag ${tag.name} must match its annotated tag object's name.`);
     }
     if (!parseReleaseTagAnnotation(paragraphs.join('\n\n'))) {
@@ -228,31 +246,66 @@ const verifyReleaseChanges = (
   }
 };
 
+const verifyReleaseCommit = (
+  git: Git,
+  commit: HistoryCommit,
+  candidates: readonly ReleaseTag[],
+  manifestsAt: (sha: string) => AppManifests
+) => {
+  const manifests = manifestsAt(commit.sha);
+  let parentManifests: AppManifests | undefined;
+  const tags = candidates.filter((tag) => {
+    if (tagMatchesApp(tag, manifests)) return true;
+    if (!commit.parentSha) return false;
+    // A malformed release must still be rejected when it deletes or renames the tagged package.
+    parentManifests ??= manifestsAt(commit.parentSha);
+    return tagMatchesApp(tag, parentManifests);
+  });
+  if (tags.length === 0) return undefined;
+
+  const versions = readReleaseVersions(git, commit, tags, manifests);
+  verifyReleaseChanges(git, commit, versions);
+  return versions;
+};
+
+export const readStableReleaseBase = (git: Git, history: readonly HistoryCommit[], baseTag: string) => {
+  const match = releaseTag.exec(baseTag);
+  if (!match) throw new Error(`Hotfix base tag ${JSON.stringify(baseTag)} must name a stable app version.`);
+  const [, packageName, baseVersion] = match;
+  const canonical = formatReleaseTag(packageName, baseVersion);
+  const legacy = formatReleaseTag(packageName, `v${baseVersion}`);
+  const refs = readReleaseTags(git);
+  const baseRefs = refs.filter(({ name }) => name === canonical || name === legacy);
+  if (baseRefs.length > 1) throw new Error(`Ambiguous hotfix base tags ${canonical} and ${legacy}.`);
+  const base = baseRefs.find(({ name }) => name === baseTag);
+  if (!base) throw new Error(`Missing hotfix base tag refs/tags/${baseTag}.`);
+  if (!base.annotated) throw new Error(`Hotfix base tag ${baseTag} must be annotated and point directly to a commit.`);
+  const baseSha = base.targetSha;
+  const commit = history.find(({ sha }) => sha === baseSha);
+  if (!commit) throw new Error(`Hotfix base tag ${baseTag} is absent from the source's first-parent history.`);
+
+  const tags = releaseTagsByCommit(git, refs, new Set([baseSha])).get(baseSha) ?? [];
+  const versions = verifyReleaseCommit(git, commit, tags, createManifestReader(git));
+  if (versions?.get(packageName)?.expectedVersion !== baseVersion) {
+    throw releaseError(baseSha, `Tag ${baseTag} must identify a verified release for ${packageName}.`);
+  }
+  return { packageName, baseTag, baseTagSha: base.objectSha, baseSha, baseVersion };
+};
+
 export const findReleases = (
   git: Git,
   history: readonly HistoryCommit[],
   manifestsAt: (sha: string) => AppManifests
 ) => {
-  const allTags = releaseTagsByCommit(git, new Set(history.map(({ sha }) => sha)));
+  const allTags = releaseTagsByCommit(git, readReleaseTags(git), new Set(history.map(({ sha }) => sha)));
   const latest = new Map<string, { index: number; currentVersion: string }>();
   const releaseShas = new Set<string>();
   for (const [index, commit] of history.entries()) {
     const candidates = allTags.get(commit.sha);
     if (!candidates) continue;
 
-    const manifests = manifestsAt(commit.sha);
-    let parentManifests: AppManifests | undefined;
-    const tags = candidates.filter((tag) => {
-      if (tagMatchesApp(tag, manifests)) return true;
-      if (!commit.parentSha) return false;
-      // A malformed release must still be rejected when it deletes or renames the tagged package.
-      parentManifests ??= manifestsAt(commit.parentSha);
-      return tagMatchesApp(tag, parentManifests);
-    });
-    if (tags.length === 0) continue;
-
-    const versions = readReleaseVersions(git, commit, tags, manifests);
-    verifyReleaseChanges(git, commit, versions);
+    const versions = verifyReleaseCommit(git, commit, candidates, manifestsAt);
+    if (!versions) continue;
     releaseShas.add(commit.sha);
     for (const [name, { expectedVersion }] of versions) {
       latest.set(name, { currentVersion: expectedVersion, index });

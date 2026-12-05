@@ -56,7 +56,13 @@ export const requireSha = (name: string, sha: string) => {
   if (!fullSha.test(sha)) throw new Error(`Provide a full commit SHA for ${name}. Received ${JSON.stringify(sha)}.`);
 };
 
-const firstParentHistory = (git: Git, sourceSha: string) => {
+export const requireFullHistory = (git: Git) => {
+  if (git('rev-parse', '--is-shallow-repository').trim() === 'true') {
+    throw new Error('Shallow checkout detected. Fetch full Git history and all tags before planning releases.');
+  }
+};
+
+export const firstParentHistory = (git: Git, sourceSha: string) => {
   const fields = git(
     'log',
     '--first-parent',
@@ -135,9 +141,7 @@ const addOnboardingBaselines = (
 export const readReleaseHistory = ({ cwd, sourceSha, onboardingSha }: ReleaseHistoryOptions): ReleaseHistory => {
   requireSha('source', sourceSha);
   const git = gitIn(cwd);
-  if (git('rev-parse', '--is-shallow-repository').trim() === 'true') {
-    throw new Error('Shallow checkout detected. Fetch full Git history and all tags before planning releases.');
-  }
+  requireFullHistory(git);
 
   const history = firstParentHistory(git, sourceSha);
   const readManifests = createManifestReader(git);

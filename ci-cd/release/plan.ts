@@ -1,6 +1,8 @@
-import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
-import { readReleaseHistory } from './history.ts';
+import { formatReleaseCommit, formatReleaseTag, readStableReleaseBase } from './evidence.ts';
+import { firstParentHistory, gitIn, readReleaseHistory, requireFullHistory, requireSha } from './history.ts';
+import { hotfixTargetVersion } from './hotfixVersions.ts';
 import { mapReleaseImpact } from './impact.ts';
+import { createManifestReader } from './manifests.ts';
 import { type AppVersionPlan, calculateReleaseVersions } from './versions.ts';
 
 type UnaffectedApp = Pick<AppVersionPlan, 'packageName' | 'baselineSha' | 'currentVersion'> & {
@@ -19,6 +21,57 @@ export type ReleasePlan = {
 
 type Stage = 'release history' | 'image impact' | 'release version calculation';
 type ReportProgress = (state: 'Starting' | 'Completed', stage: Stage, packageNames?: readonly string[]) => void;
+
+type HotfixSelection = { baseTag: string; branchRef: string; sourceSha: string };
+type HotfixBranchBinding = { packageName: string; targetVersion: string; branchRef: string };
+
+type HotfixPlanOptions = {
+  cwd: string;
+  selection: HotfixSelection;
+  // This configuration comes from the trusted runner independently of the requested selection.
+  activeBranches: readonly HotfixBranchBinding[];
+};
+
+export const createHotfixReleasePlan = ({ cwd, selection, activeBranches }: HotfixPlanOptions) => {
+  const { baseTag, branchRef, sourceSha } = selection;
+  requireSha('source', sourceSha);
+  if (!branchRef.startsWith('refs/heads/')) {
+    throw new Error(
+      `Provide a full branch ref under refs/heads/ for the hotfix. Received ${JSON.stringify(branchRef)}.`
+    );
+  }
+  if (branchRef === 'refs/heads/main') throw new Error('Hotfix planning requires a separate branch from main.');
+
+  const git = gitIn(cwd);
+  git('check-ref-format', branchRef);
+  requireFullHistory(git);
+  const branch = git('for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', branchRef)
+    .split('\n')
+    .find((line) => line.startsWith(`${branchRef}\0`));
+  if (!branch) throw new Error(`Missing hotfix branch ${branchRef}.`);
+  const [, tip, symbolicTarget] = branch.split('\0');
+  if (symbolicTarget) throw new Error(`Hotfix branch ${branchRef} must be a direct branch ref.`);
+  if (tip !== sourceSha)
+    throw new Error(`Hotfix source SHA ${sourceSha} must match the tip of ${branchRef} at ${tip}.`);
+
+  const base = readStableReleaseBase(git, firstParentHistory(git, sourceSha), baseTag);
+  const { packageName } = base;
+  const targetVersion = hotfixTargetVersion(base.baseVersion);
+  const bindings = activeBranches.filter(
+    (line) => line.packageName === packageName && line.targetVersion === targetVersion
+  );
+  if (bindings.length !== 1 || bindings[0].branchRef !== branchRef) {
+    throw new Error(
+      `Hotfix selection requires ${branchRef} to be the only active branch for ${packageName} ${targetVersion}.`
+    );
+  }
+
+  const sourceApps = createManifestReader(git, { requireStableVersion: false })(sourceSha);
+  if (!sourceApps.has(packageName)) {
+    throw new Error(`Hotfix source SHA ${sourceSha} has no deployable app manifest for ${packageName}.`);
+  }
+  return { ...base, branchRef, sourceSha, targetVersion };
+};
 
 export const createReleasePlan = async (
   options: Parameters<typeof readReleaseHistory>[0],

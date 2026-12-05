@@ -96,10 +96,15 @@ The wrapper passes the file and flags to `vpx --silent ci-cd/release.ts --images
 
 ## Planned hotfix job
 
-This example reuses the full checkout, install, build, lint and test jobs above. The runner receives the hotfix selection from an authorized release request and checks it against the trusted push event. The example selects `refs/heads/maintenance/vite-1.4`, an arbitrary branch name, for one app's published stable tag.
+This example reuses the full checkout, install, build, lint and test jobs above. The runner receives the hotfix selection from an authorized release request and checks it against the trusted push event. It supplies separately maintained, trusted branch bindings keyed by app and target patch. The checkout contains the selected full branch ref at the trusted event tip and the published release tags. The example selects `refs/heads/maintenance/vite-1.4`, an arbitrary branch name, for one app's published stable tag.
 
 ```yaml
 # Example values supplied by the trusted runner.
+trusted_hotfix_branches:
+  - package_name: '@goto/vite-app'
+    target_version: '1.4.3'
+    branch_ref: refs/heads/maintenance/vite-1.4
+
 trusted_hotfix_selection:
   base_tag: '@goto/vite-app-1.4.2'
   branch_ref: refs/heads/maintenance/vite-1.4
@@ -114,6 +119,7 @@ jobs:
       and event.sha == trusted_hotfix_selection.source_sha
     steps:
       - planned_prepare_hotfix:
+          active_branches: trusted_hotfix_branches
           base_tag: trusted_hotfix_selection.base_tag
           branch_ref: trusted_hotfix_selection.branch_ref
           source_sha: event.sha
@@ -139,6 +145,6 @@ jobs:
           images: verified_images.images
 ```
 
-Preparation verifies the annotated base tag, the source tip and its first-parent ancestry. Before publishing, recheck that the selected branch owns the app and target patch. The server checks the expected branch tip and requires the tag ref to be absent before it updates both refs atomically. Confirm the Git result before adding the image alias to the verified digest.
+The internal planner verifies the annotated base tag, the source tip and its first-parent ancestry against the checkout. Before publishing, recheck that the selected branch owns the app and target patch. The server checks the expected branch tip and requires the tag ref to be absent before it updates both refs atomically. Confirm the Git result before adding the image alias to the verified digest.
 
 The first hotfix in this example publishes Git tag `@goto/vite-app-1.4.3-hotfix.1` and image alias `registry.example/team/goto/vite-app:1.4.3-hotfix.1`. The next published fix uses `@goto/vite-app-1.4.3-hotfix.2` and `registry.example/team/goto/vite-app:1.4.3-hotfix.2`. Retain the saved candidate and verified image result across retries so an interrupted run can finish with the same version and digest. [Hotfix numbering and integration into main](release-planner.md#hotfix-versions)
