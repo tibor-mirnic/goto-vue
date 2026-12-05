@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
+import { formatReleaseTag } from '../evidence.ts';
 import { readImageHandoff } from '../imageHandoff.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -44,7 +45,7 @@ const metadata = (apps: readonly (typeof primary)[]) => {
   return {
     releaseCommitSubject,
     releaseCommitMessage: `${releaseCommitSubject}\n\n${entries}`,
-    gitTags: apps.map(({ packageName, version }) => `${packageName}-v${version}`)
+    gitTags: apps.map(({ packageName, version }) => formatReleaseTag(packageName, version))
   };
 };
 
@@ -88,6 +89,20 @@ test('names scoped apps from their manifests and keeps equal basenames distinct 
   expect(git('show-ref', '--head')).toBe(refs);
   expect(readFileSync(join(cwd, '.git/index'))).toEqual(index);
   expect(readFileSync(join(cwd, 'dist/ignored.txt'), 'utf8')).toBe('ignored output');
+});
+
+test('uses the exact candidate manifest version in the Git tag and image alias', () => {
+  const app = { ...primary, packageName: '@demo/web-app', version: '1.2.3' };
+  const handoff = prepare([app]);
+
+  const validated = validate(handoff);
+  if (validated.status !== 'release') throw new Error('Expected a release handoff.');
+  const [{ repository, version, candidateTag }] = validated.apps;
+  expect(validated.gitTags).toEqual(['@demo/web-app-1.2.3']);
+  expect(`${repository}:${version}`).toBe('registry.example/team/demo/web-app:1.2.3');
+  expect(candidateTag).toBe(`candidate-${handoff.candidateSha}`);
+  expect(handoff.releaseCommitMessage).toBe('chore: release 1 app\n\n@demo/web-app:v1.2.3');
+  expect(() => validate({ ...handoff, gitTags: ['@demo/web-app-v1.2.3'] })).toThrow(/ordered Git tags/i);
 });
 
 test.each([

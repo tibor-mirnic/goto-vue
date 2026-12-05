@@ -71,6 +71,8 @@ release() {
 
 For a disposable reproduction, use a remote initialized from a full source clone with its tags. Source `b5795b687dfee06a887c3f40d5c4b5039d896659` and the original onboarding SHA plan version `0.1.0` for `@goto/api`, `@goto/nuxt-app` and `@goto/vite-app`. Record the exit status and logs for the single install, workspace build and both parallel checks for that source. Save the read-only plan and refs before preparation.
 
+This reproduction runs the CLI from the pinned source checkout, so its plan and preparation JSON use the historical Git tag names, such as `@goto/vite-app-v0.1.0`.
+
 ```sh
 release > "$handoff_dir/plan.json"
 git for-each-ref --format='%(objectname) %(refname)' refs/tags > "$handoff_dir/local-tags.before"

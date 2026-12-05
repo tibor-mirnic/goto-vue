@@ -14,7 +14,7 @@ pnpm exec vp run ci-cd:plan --onboarding-sha 6e29b1882db8ea40387f56526257fb165c8
 
 Use `--source-sha` to pin a source. Both SHA arguments accept full lowercase commit SHAs. The onboarding SHA must be on the source’s first-parent history. Once every deployable app has a verified release on that history, `--onboarding-sha` is optional.
 
-Vite+ adds task headers to the local preview. For JSON-only stdout in CI, run the planner directly with the SHA of the commit being evaluated. This reproducible example pins the version-calculation commit.
+Vite+ adds task headers to the local preview. For JSON-only stdout in CI, run the planner directly with the SHA of the commit being evaluated. This reproducible example uses the CLI from the working checkout and pins the version-calculation commit as its source.
 
 ```sh
 pnpm exec vpx --silent ci-cd/release.ts \
@@ -46,7 +46,7 @@ flowchart TD
 
 Each app’s baseline is its latest verified first-parent release commit, and that commit’s manifest supplies the current version. Before the first release, the onboarding commit and its manifest supply the baseline and version. For an app introduced after onboarding, the baseline is the introduction commit’s first parent and the initial manifest supplies the current version. This includes the introduction commit in the range.
 
-A verified release has matching annotated tags, a message that declares the app versions, version-only manifest edits and any permitted app changelog edits. Each tag points directly to that commit and carries one `Image: <repository>@sha256:<digest>` annotation. The planner also recognizes historical release titles that list the app versions inline. A commit with a release title and unreleased image impact blocks planning if it lacks verified release evidence.
+A verified release has matching annotated tags, a message that declares the app versions, version-only manifest edits and any permitted app changelog edits. Each tag points directly to that commit and carries one `Image: <repository>@sha256:<digest>` annotation. The planner recognizes legacy Git tags in the `<package>-v<version>` format as historical release evidence and also recognizes historical release titles that list the app versions inline. A commit with a release title and unreleased image impact blocks planning if it lacks verified release evidence.
 
 Impact follows file ownership and transitive production dependencies. For example, an edit to the API source affects `@goto/api`, a production edit in `packages/domain/palette-ssr` affects `@goto/nuxt-app`, and a shared production UI edit reaches both hosts. Shared build inputs such as `pnpm-lock.yaml` can affect every app. Identified documentation, tests, Storybook-only files, E2E apps and release orchestration are excluded from image impact. A squash commit is evaluated once against its parent.
 
@@ -56,7 +56,7 @@ A `!` in the Conventional Commits header or a recognized `BREAKING CHANGE` foote
 
 - `sourceSha` is the commit evaluated. `status` is `release` or `no-release`.
 - `apps` lists every deployable app in package-name order, with `packageName`, `baselineSha`, `currentVersion`, `proposedVersion`, `bump` and `contributions`. Each contribution records the commit `sha`, its `subject` and the impact `reasons`. Entries for apps with no bump have `null` for `proposedVersion` and `bump` and `[]` for `contributions`.
-- `releaseCommitSubject` is `chore: release 1 app` or `chore: release N apps`. `releaseCommitMessage` includes the subject, a blank line and one `<package>:v<version>` entry per app. The entries and `gitTags` use full package names in package-name order. A `no-release` plan sets both commit fields to `null` and `gitTags` to `[]`.
+- `releaseCommitSubject` is `chore: release 1 app` or `chore: release N apps`. `releaseCommitMessage` includes the subject, a blank line and one `<package>:v<version>` entry per app. The `gitTags` use `<package>-<version>`. Both lists use full package names in package-name order. A `no-release` plan sets both commit fields to `null` and `gitTags` to `[]`.
 
 The pinned example proposes `0.0.0` → `0.1.0` for all three apps. The two contributing feature commits, `0bebd41` and `22c2dd7`, changed `package.json`, `pnpm-workspace.yaml` and `pnpm-lock.yaml`. Those paths appear as `workspace` reasons for each app. The resulting `releaseCommitMessage` is shown below.
 
@@ -71,9 +71,9 @@ chore: release 3 apps
 The corresponding `gitTags` are listed below.
 
 ```text
-@goto/api-v0.1.0
-@goto/nuxt-app-v0.1.0
-@goto/vite-app-v0.1.0
+@goto/api-0.1.0
+@goto/nuxt-app-0.1.0
+@goto/vite-app-0.1.0
 ```
 
 The commit hook enforces a separate 100-character limit per body line. Each release line holds the full package name and version, so an unusually long package identifier can exceed that limit.

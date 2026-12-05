@@ -192,7 +192,7 @@ test('uses staggered baselines, omits verified releases for every app, and retai
   const misleading = change('apps/vite/src/example.ts', 'chore: release @sample/vite:v8.0.0');
   manifest('nuxt', '0.1.0');
   const nuxtRelease = commit('-m', 'chore: release @sample/nuxt:v0.1.0');
-  tag('@sample/nuxt-v0.1.0');
+  tag('@sample/nuxt-0.1.0');
 
   const release = readReleaseHistory({ cwd, sourceSha: nuxtRelease, onboardingSha });
   expect(release.apps['@sample/api'].commits.map(({ sha }) => sha)).toEqual([misleading]);
@@ -208,10 +208,15 @@ test('uses staggered baselines, omits verified releases for every app, and retai
   expect(history.apps['@sample/vite'].commits.map(({ sha }) => sha)).toEqual([first, misleading, sourceSha]);
 });
 
-test('accepts a complete multi-app release and needs no onboarding after every app has released', () => {
+test('accepts a complete multi-app release with both tag spellings and needs no onboarding', () => {
   for (const app of apps) manifest(app, '0.1.0');
-  const sourceSha = commit('-m', 'chore: release @sample/vite:v0.1.0, @sample/api:v0.1.0, @sample/nuxt:v0.1.0');
-  for (const app of apps) tag(`@sample/${app}-v0.1.0`);
+  const sourceSha = commit(
+    '-m',
+    'chore: release 3 apps\n\n@sample/api:v0.1.0\n@sample/nuxt:v0.1.0\n@sample/vite:v0.1.0'
+  );
+  tag('@sample/api-v0.1.0');
+  tag('@sample/nuxt-0.1.0');
+  tag('@sample/vite-0.1.0');
 
   const history = readReleaseHistory({ cwd, sourceSha });
   for (const app of apps) {
@@ -222,6 +227,43 @@ test('accepts a complete multi-app release and needs no onboarding after every a
       commits: []
     });
   }
+});
+
+test('uses the full scoped package name for hyphenated app tags', () => {
+  manifest('worker', '0.0.0', { name: '@sample/api-v2-worker' });
+  const onboarding = commit('-m', 'feat: add an API worker');
+  manifest('worker', '1.2.3', { name: '@sample/api-v2-worker' });
+  const releaseSha = commit('-m', 'chore: release 1 app\n\n@sample/api-v2-worker:v1.2.3');
+  tag('@sample/api-v2-worker-1.2.3');
+
+  const sourceSha = change('README.md', 'docs: document the worker');
+  tag('@sample/api-notes');
+  tag('@sample/api-v2-worker-tools-1.2.3');
+
+  const history = readReleaseHistory({ cwd, sourceSha, onboardingSha: onboarding });
+  expect(history.apps['@sample/api']).toMatchObject({ baselineSha: onboarding, currentVersion: '0.0.0' });
+  expect(history.apps['@sample/api-v2-worker']).toMatchObject({ baselineSha: releaseSha, currentVersion: '1.2.3' });
+  expect(history.apps['@sample/api'].commits.map(({ sha }) => sha)).toEqual([sourceSha]);
+});
+
+test.each(['@sample/api-01.2.3', '@sample/api-1.2', '@sample/api-v1.2'])(
+  'rejects the malformed release tag %s',
+  (name) => {
+    manifest('api', '1.2.3');
+    const sourceSha = commit('-m', 'chore: release 1 app\n\n@sample/api:v1.2.3');
+    tag(name);
+
+    expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(`Unexpected release tag ${name}`);
+  }
+);
+
+test('rejects both Git tag spellings on the same app release', () => {
+  manifest('api', '1.2.3');
+  const sourceSha = commit('-m', 'chore: release 1 app\n\n@sample/api:v1.2.3');
+  tag('@sample/api-1.2.3');
+  tag('@sample/api-v1.2.3');
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow('Unexpected release tag');
 });
 
 test.each([
@@ -286,14 +328,14 @@ test('rejects an incomplete set of release tags', () => {
   tag('@sample/api-v0.2.0');
 
   expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(
-    new RegExp(`${sourceSha}.*missing.*@sample/vite-v0\\.3\\.0`, 'i')
+    new RegExp(`${sourceSha}.*missing.*@sample/vite-0\\.3\\.0`, 'i')
   );
 });
 
 test('rejects a release tag for an app whose manifest the tagged commit removes', () => {
   git('rm', 'apps/api/package.json');
   const sourceSha = commit('-m', 'chore: release @sample/api:v0.2.0');
-  tag('@sample/api-v0.2.0');
+  tag('@sample/api-0.2.0');
 
   expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(
     /@sample\/api.*no deployable app manifest/i
@@ -301,7 +343,7 @@ test('rejects a release tag for an app whose manifest the tagged commit removes'
 });
 
 test.each([
-  ['lightweight tag', () => git('tag', '@sample/api-v0.2.0'), /@sample\/api-v0\.2\.0.*annotated/i],
+  ['lightweight tag', () => git('tag', '@sample/api-0.2.0'), /@sample\/api-0\.2\.0.*annotated/i],
   [
     'missing digest',
     () => tag('@sample/api-v0.2.0', 'Image: registry.example.test/team/container:latest'),

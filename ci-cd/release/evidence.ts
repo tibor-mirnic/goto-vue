@@ -11,7 +11,8 @@ import {
 } from './manifests.ts';
 
 const releaseEntry = new RegExp(`^(${packageNamePattern}):v(${versionPattern})$`);
-const releaseTag = new RegExp(`^(.+)-v${versionPattern}$`);
+const releaseTag = new RegExp(`^(.+)-v?(${versionPattern})$`);
+const releaseTagMarker = /-(?:v|[0-9]+(?:\.|$))/;
 const releaseTitle = 'chore: release ';
 const countedReleaseTitle = new RegExp(`^${releaseTitle}[0-9]+ apps?$`);
 
@@ -23,7 +24,7 @@ export const formatReleaseCommit = (apps: readonly { packageName: string; propos
   return { releaseCommitSubject, releaseCommitMessage: `${releaseCommitSubject}\n\n${body}` };
 };
 
-export const formatReleaseTag = (packageName: string, version: string) => `${packageName}-v${version}`;
+export const formatReleaseTag = (packageName: string, version: string) => `${packageName}-${version}`;
 
 const inlineReleaseEntries = (subject: string) =>
   subject.startsWith(releaseTitle) ? subject.slice(releaseTitle.length).split(', ') : [];
@@ -54,7 +55,7 @@ const releaseTagsByCommit = (git: Git, history: ReadonlySet<string>) => {
   if (!refs) return tags;
   for (const ref of refs.split('\n')) {
     const [name, objectType, objectSha, targetType, targetSha] = ref.split('\0');
-    if (!name.includes('-v')) continue;
+    if (!releaseTagMarker.test(name)) continue;
     const sha = targetType === 'tag' ? git('rev-parse', '--verify', `${objectSha}^{}`).trim() : targetSha || objectSha;
     if (!history.has(sha)) continue;
 
@@ -70,7 +71,11 @@ const releaseError = (sha: string, detail: string) => new Error(`Incomplete rele
 
 const tagMatchesApp = ({ name }: ReleaseTag, manifests: AppManifests) => {
   const match = releaseTag.exec(name);
-  return match ? manifests.has(match[1]) : Array.from(manifests.keys()).some((app) => name.startsWith(`${app}-v`));
+  if (match) return manifests.has(match[1]);
+  // Keep malformed version-like tags in the evidence check for their app.
+  return Array.from(manifests.keys()).some(
+    (app) => name.startsWith(app) && releaseTagMarker.exec(name.slice(app.length))?.index === 0
+  );
 };
 
 type AppRelease = {
@@ -123,11 +128,12 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
     throw releaseError(sha, 'List the app versions in package-name order in the release body.');
   }
 
-  const expectedTags = new Set(
-    Array.from(versions, ([name, { expectedVersion }]) => formatReleaseTag(name, expectedVersion))
+  const missingTags = new Map(
+    Array.from(versions, ([name, { expectedVersion }]) => [name, formatReleaseTag(name, expectedVersion)])
   );
   for (const tag of tags) {
-    if (!expectedTags.delete(tag.name)) {
+    const match = releaseTag.exec(tag.name);
+    if (!match || versions.get(match[1])?.expectedVersion !== match[2] || !missingTags.delete(match[1])) {
       throw releaseError(commit.sha, `Unexpected release tag ${tag.name} for title ${JSON.stringify(subject)}.`);
     }
     if (!tag.annotated) {
@@ -149,10 +155,10 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
       );
     }
   }
-  if (expectedTags.size > 0) {
+  if (missingTags.size > 0) {
     throw releaseError(
       commit.sha,
-      `Missing release tags ${Array.from(expectedTags).join(', ')}. Fetch all tags and verify publication.`
+      `Missing release tags ${Array.from(missingTags.values()).join(', ')}. Fetch all tags and verify publication.`
     );
   }
   return versions;

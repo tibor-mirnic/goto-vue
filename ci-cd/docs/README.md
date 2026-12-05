@@ -14,6 +14,8 @@ Build the app images and verify Vite static delivery, Hono and Nuxt SSR together
 
 The release CLI prepares a local candidate and uses the saved preparation JSON to build and verify its images in the registry. Git publication, image version aliases and deployment are planned.
 
+For `@goto/vite-app` at version `1.2.3`, the planner returns `@goto/vite-app-1.2.3` as the Git tag name and writes `@goto/vite-app:v1.2.3` in the release commit body. With `registry.example/team` as the registry namespace, the image command stages `registry.example/team/goto/vite-app:candidate-<sha>`, where `<sha>` is the full candidate commit SHA. The planned version alias is `registry.example/team/goto/vite-app:1.2.3` and will point to the same verified digest.
+
 ```mermaid
 flowchart TD
     Command{"Which release command?"}

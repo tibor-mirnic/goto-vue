@@ -207,7 +207,7 @@ test('plans exact versions, subjects, reasons and ordered release refs across di
     ],
     releaseCommitSubject: 'chore: release 2 apps',
     releaseCommitMessage: `chore: release 2 apps\n\n${backend}:v0.0.1\n${frontend}:v0.1.0`,
-    gitTags: [`${backend}-v0.0.1`, `${frontend}-v0.1.0`]
+    gitTags: [`${backend}-0.0.1`, `${frontend}-0.1.0`]
   });
   expect(result.stderr).toContain(featureSha);
   expect(result.stderr).toContain(backend);
@@ -228,6 +228,7 @@ test('prepares a clean verified Git candidate with an exact message, parent, tre
   const args = ['--onboarding-sha', onboardingSha, '--source-sha', sourceSha];
   const tags = git('show-ref', '--tags');
   const { releaseCommitSubject, releaseCommitMessage, gitTags } = readPlan(run(...args));
+  expect(gitTags).toEqual([`${backend}-0.1.0`, `${frontend}-0.1.0`]);
   expect(git('rev-parse', 'HEAD')).toBe(sourceSha);
   expect(git('status', '--porcelain=v1')).toBe('');
 
@@ -451,7 +452,7 @@ test('counts a squash once, recognizes the exact planned release and plans a lat
     ],
     releaseCommitSubject: 'chore: release 1 app',
     releaseCommitMessage: `chore: release 1 app\n\n${backend}:v0.1.1`,
-    gitTags: [`${backend}-v0.1.1`]
+    gitTags: [`${backend}-0.1.1`]
   });
 });
 
