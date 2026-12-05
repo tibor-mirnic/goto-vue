@@ -1,11 +1,11 @@
 import { realpathSync } from 'node:fs';
-import { isIPv6 } from 'node:net';
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { checkCandidateWorktree } from './candidateTree.ts';
 import { formatReleaseCommit, formatReleaseTag } from './evidence.ts';
 import { gitIn, requireSha } from './history.ts';
+import { isImageRegistryHost, isImageRepository, isImageRepositoryComponent } from './imageReference.ts';
 import { type Git, checkManifestVersionChange, createManifestReader } from './manifests.ts';
 
 type Options = { cwd: string; sourceSha: string; registryNamespace?: string };
@@ -13,25 +13,15 @@ type Options = { cwd: string; sourceSha: string; registryNamespace?: string };
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// Distribution image references restrict the separators allowed inside repository components.
-const repositoryComponent = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/;
-const hostLabel = '[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?';
-const registry = new RegExp(`^(?:${hostLabel}(?:\\.${hostLabel})*|\\[([a-fA-F0-9:]+)\\])(?::([0-9]+))?$`);
-
 const readRegistryNamespace = (namespace: string | undefined) => {
   const [host, ...parts] = namespace?.split('/') ?? [];
   const path = parts.join('/');
-  const match = registry.exec(host ?? '');
-  const [, ipv6, port] = match ?? [];
   if (
     !namespace ||
     /\s/.test(namespace) ||
-    !match ||
-    (host !== 'localhost' && !/[.:A-Z]/.test(host)) ||
-    (ipv6 !== undefined && !isIPv6(ipv6)) ||
-    (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) ||
+    !isImageRegistryHost(host) ||
     !parts.length ||
-    !parts.every((part) => repositoryComponent.test(part))
+    !parts.every(isImageRepositoryComponent)
   ) {
     throw new Error('Provide an image registry namespace with an explicit host and repository prefix.');
   }
@@ -76,10 +66,8 @@ const readImageApps = (
     if (input.directory !== directory) throw new Error(`Expected app directory ${directory} for ${packageName}.`);
     if (input.version !== version) throw new Error(`Expected candidate version ${version} for ${packageName}.`);
 
-    const packagePath = packageName.replace(/^@/, '');
-    const imagePath = `${path}/${packagePath}`;
-    const repository = `${host}/${imagePath}`;
-    if (imagePath.length > 255 || !packagePath.split('/').every((part) => repositoryComponent.test(part))) {
+    const repository = `${host}/${path}/${packageName.replace(/^@/, '')}`;
+    if (!isImageRepository(repository)) {
       throw new Error(`Package ${packageName} cannot be represented as image repository ${repository}.`);
     }
     if (destinations.has(repository)) throw new Error(`Duplicate image destination ${repository}:${candidateTag}.`);

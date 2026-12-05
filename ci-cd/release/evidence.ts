@@ -1,4 +1,5 @@
 import type { HistoryCommit } from './history.ts';
+import { isImageRepository } from './imageReference.ts';
 import {
   type AppManifest,
   type AppManifests,
@@ -35,8 +36,28 @@ export const hasReleaseCommitTitle = ({ message, subject }: HistoryCommit) => {
   return entries.length > 0 && entries.every((entry) => releaseEntry.test(entry));
 };
 
-const imageAnnotation =
-  /^Image: [a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$/;
+const imageAnnotation = /^Image: ([^@\s]+)@(sha256:[0-9a-f]{64})$/;
+const historicalImageRepository = /^[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+$/;
+
+type ReleaseImage = { repository: string; digest: string };
+
+export const formatReleaseTagAnnotation = ({ repository, digest }: ReleaseImage) => {
+  const line = `Image: ${repository}@${digest}`;
+  if (!isImageRepository(repository) || !imageAnnotation.test(line)) {
+    throw new Error('Provide an image repository and its sha256 digest for the release tag.');
+  }
+  return line;
+};
+
+export const parseReleaseTagAnnotation = (annotation: string): ReleaseImage | undefined => {
+  const images = annotation.split('\n').filter((line) => line.startsWith('Image:'));
+  if (images.length !== 1) return undefined;
+  const match = imageAnnotation.exec(images[0]);
+  if (!match) return undefined;
+  const [, repository, digest] = match;
+  if (!historicalImageRepository.test(repository) && !isImageRepository(repository)) return undefined;
+  return { repository, digest };
+};
 
 type ReleaseTag = {
   name: string;
@@ -144,11 +165,7 @@ const readReleaseVersions = (git: Git, commit: HistoryCommit, tags: readonly Rel
     if (!headers.split('\n').includes(`tag ${tag.name}`)) {
       throw releaseError(commit.sha, `Tag ${tag.name} must match its annotated tag object's name.`);
     }
-    const images = paragraphs
-      .join('\n\n')
-      .split('\n')
-      .filter((line) => line.startsWith('Image:'));
-    if (images.length !== 1 || !imageAnnotation.test(images[0])) {
+    if (!parseReleaseTagAnnotation(paragraphs.join('\n\n'))) {
       throw releaseError(
         commit.sha,
         `Tag ${tag.name} must contain one Image: registry/repository@sha256:<digest> annotation.`

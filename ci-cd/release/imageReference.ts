@@ -1,0 +1,25 @@
+import { isIPv6 } from 'node:net';
+
+// Distribution image references restrict the separators allowed inside repository components.
+const repositoryComponent = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/;
+const hostLabel = '[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?';
+const registry = new RegExp(`^(?:${hostLabel}(?:\\.${hostLabel})*|\\[([a-fA-F0-9:]+)\\])(?::([0-9]+))?$`);
+
+export const isImageRepositoryComponent = (component: string) => repositoryComponent.test(component);
+
+export const isImageRegistryHost = (host: string) => {
+  const match = registry.exec(host);
+  if (!match || (host !== 'localhost' && !/[.:A-Z]/.test(host))) return false;
+  const [, ipv6, port] = match;
+  return (ipv6 === undefined || isIPv6(ipv6)) && (port === undefined || (Number(port) >= 1 && Number(port) <= 65535));
+};
+
+export const isImageRepository = (repository: string) => {
+  const [host, ...parts] = repository.split('/');
+  return (
+    isImageRegistryHost(host) &&
+    parts.length > 0 &&
+    parts.join('/').length <= 255 &&
+    parts.every(isImageRepositoryComponent)
+  );
+};

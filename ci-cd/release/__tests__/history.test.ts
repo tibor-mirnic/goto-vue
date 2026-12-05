@@ -5,9 +5,11 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vite-plus/test';
 
 import { readReleaseHistory } from '../../release.ts';
+import { formatReleaseTagAnnotation, parseReleaseTagAnnotation } from '../evidence.ts';
 
 const apps = ['api', 'nuxt', 'vite'] as const;
 const digest = 'b'.repeat(64);
+const imageAnnotation = `Image: registry.example.test/team/container@sha256:${digest}`;
 const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 let directory: string;
 let cwd: string;
@@ -47,8 +49,7 @@ const commit = (...messageArgs: string[]) => {
   return git('rev-parse', 'HEAD');
 };
 
-const tag = (appVersion: string, image = `Image: registry.example.test/team/container@sha256:${digest}`) =>
-  git('tag', '-a', appVersion, '-m', image);
+const tag = (appVersion: string, image = imageAnnotation) => git('tag', '-a', appVersion, '-m', image);
 
 const change = (path: string, subject: string) => {
   write(path, subject);
@@ -341,6 +342,73 @@ test('rejects a release tag for an app whose manifest the tagged commit removes'
     /@sample\/api.*no deployable app manifest/i
   );
 });
+
+test.each(['registry.example.test', 'Registry.example.test:5000', '[2001:DB8::1]', '[2001:DB8::1]:05000'])(
+  'recognizes a release annotated with an image from %s',
+  (host) => {
+    manifest('api', '0.2.0');
+    const sourceSha = commit('-m', 'chore: release 1 app\n\n@sample/api:v0.2.0');
+    const name = '@sample/api-0.2.0';
+    const image = { repository: `${host}/team/sample/api`, digest: `sha256:${digest}` };
+    const annotation = formatReleaseTagAnnotation(image);
+    expect(annotation).toBe(`Image: ${image.repository}@${image.digest}`);
+    tag(name, annotation);
+
+    expect(parseReleaseTagAnnotation(git('for-each-ref', '--format=%(contents)', `refs/tags/${name}`))).toEqual(image);
+    const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
+
+    expect(history.apps['@sample/api']).toMatchObject({ baselineSha: sourceSha, currentVersion: '0.2.0' });
+  }
+);
+
+test('recognizes a historical tag with an image annotation between release notes', () => {
+  manifest('api', '0.2.0');
+  const sourceSha = commit('-m', 'chore: release @sample/api:v0.2.0');
+  const name = '@sample/api-v0.2.0';
+  const image = { repository: 'registry/team/sample._-api', digest: `sha256:${digest}` };
+  tag(name, `Release notes\n\nImage: ${image.repository}@${image.digest}\n\nSee the changelog for details.`);
+
+  expect(parseReleaseTagAnnotation(git('for-each-ref', '--format=%(contents)', `refs/tags/${name}`))).toEqual(image);
+  const history = readReleaseHistory({ cwd, sourceSha, onboardingSha });
+
+  expect(history.apps['@sample/api']).toMatchObject({ baselineSha: sourceSha, currentVersion: '0.2.0' });
+});
+
+test.each([
+  ['no image line', 'Release notes'],
+  ['duplicate image lines', `${imageAnnotation}\n\n${imageAnnotation}`],
+  ['an extra malformed image line', `${imageAnnotation}\n\nImage: missing`],
+  ['an invalid IPv6 host', `Image: [2001:::1]/team/api@sha256:${digest}`],
+  ['an invalid IPv6 port', `Image: [2001:DB8::1]:65536/team/api@sha256:${digest}`],
+  ['an invalid repository path on IPv6', `Image: [2001:DB8::1]/team/a..b@sha256:${digest}`]
+])('rejects an annotation with %s', (_case, annotation) => {
+  manifest('api', '0.2.0');
+  const sourceSha = commit('-m', 'chore: release 1 app\n\n@sample/api:v0.2.0');
+  tag('@sample/api-0.2.0', annotation);
+
+  expect(() => readReleaseHistory({ cwd, sourceSha, onboardingSha })).toThrow(/must contain one Image:/);
+});
+
+test.each([
+  'registry.example:0/team/api',
+  'registry.example:65536/team/api',
+  'registry..example/team/api',
+  'registry.example/team/a._b',
+  '[2001:DB8::1]/team/a..b'
+])('refuses to format a release annotation with invalid repository %s', (repository) => {
+  expect(() => formatReleaseTagAnnotation({ repository, digest: `sha256:${digest}` })).toThrow(
+    /image repository and its sha256 digest/
+  );
+});
+
+test.each([`sha256:${digest}\nRelease notes`, `sha256:${digest}\n`, `sha512:${digest}`, `sha256:${digest.slice(1)}`])(
+  'refuses to format a release annotation with invalid digest %j',
+  (invalidDigest) => {
+    expect(() =>
+      formatReleaseTagAnnotation({ repository: 'registry.example/team/api', digest: invalidDigest })
+    ).toThrow(/image repository and its sha256 digest/);
+  }
+);
 
 test.each([
   ['lightweight tag', () => git('tag', '@sample/api-0.2.0'), /@sample\/api-0\.2\.0.*annotated/i],
